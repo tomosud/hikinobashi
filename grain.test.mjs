@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { granularity, headTransmission, neutralPack, prepareFilm, preparePaper } from './film.js'
-import { cloudStrength, dropletArea, dyeBands, grainFloats, grainOf, layerAbsorption, levels, newTrace, packGrain, paper, printNoise, silverArea, trace, usualGrain } from './grain.js'
+import { cloudSigma, cloudStrength, dropletArea, dyeBands, grainFloats, grainOf, layerAbsorption, levels, newTrace, packGrain, paper, printNoise, silverArea, trace, usualGrain } from './grain.js'
 import { filmSpot } from './engine.js'
 import { flatSheet } from './geometry.js'
 import { describe, notes } from './stocks.js'
@@ -28,13 +28,13 @@ test('the sheet notes the right place on the film, in real lengths', () => {
   const large = filmSpot({ ...pose, zoom: 2 }, film)
   assert.deepEqual(large(1, 1).slice(0, 2).map(Math.round), [27000, 18000])
   // f/8 at 6.9 times: the lens alone spreads a point by .42 × .55 × 8 × 7.9 µm.
-  const spread = Math.sqrt(at(.5, .5)[2] - 4) * 250 / 36
+  const spread = Math.sqrt(at(.5, .5)[2] - cloudSigma ** 2) * 250 / 36
   assert.ok(Math.abs(spread - 14.7) < 1.5, String(spread))
 })
 test('grain is lost out of focus, in motion, and on lifted paper', () => {
   const sigma = (...states) => { const t = newTrace(1); states.forEach(s => trace(t, 1, filmSpot({ ...pose, ...s }, film))); return grainOf([t], plain).layers[0].map[31][2] }
   const still = sigma({})
-  assert.ok(sigma({ focus: .2 }) > still * 2)
+  assert.ok(sigma({ focus: .2 }) > still * 1.6)
   assert.ok(sigma({}, { x: .002 }) > still * 3)
   const bend = [...flatSheet]; bend[3] = .4
   const t = newTrace(1); trace(t, 1, filmSpot({ ...pose, bend }, film))

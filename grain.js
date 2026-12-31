@@ -11,12 +11,13 @@
 // Those which develop colour the oil droplets around them. The droplets, and
 // the silver grains of black-and-white paper, are the end of the line. They
 // have an edge.
-import { headTransmission, paperExposure, silverGrain } from './film.js'
+import { cloudSigma, headTransmission, paperExposure, silverGrain } from './film.js'
 import { paperMM } from './optics.js'
 
 const L = [0, 1, 2]
 export const levels = 17, levelStep = .15 // of print density in the table below
-export const cloudSigma = 2, silverSigma = .8 // of a dye cloud in the film, about 5 µm across, and of a clump of silver
+export { cloudSigma }
+export const silverSigma = .8 // of a clump of silver in the film
 export const paper = {
   // Lattices as [cells, µm]. One crystal in each cell, anywhere inside it.
   // Yellow: 0.6 µm cubes, 30 mg silver per square foot. The others: 0.38 µm

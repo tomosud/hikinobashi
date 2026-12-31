@@ -59,7 +59,7 @@ const row = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`
 export function describe(key, name, profile, prepared) {
   const [kind, note] = notes[key], f = facts(profile, prepared), g = granularity[key], film = profile.info.stage === 'filming'
   const list = film ? [
-    row('Granularity', `RMS ${g.rms}${g.estimate ? ', estimated' : ''}`), row('Dye clouds', `${(cloudSigma * 2.355).toFixed(0)} µm`),
+    row('Granularity', `RMS ${g.rms}${g.estimate ? ', estimated' : ''}`), row('Dye clouds', `${cloudSigma * 4} µm`),
     row('Contrast', f.contrast.toFixed(2)), row('Range', `${f.stops.toFixed(0)} stops`)]
     : [row('Contrast', f.contrast.toFixed(1)), row('Range', `${f.stops.toFixed(1)} stops`), row('Black', `density ${f.black.toFixed(1)}`),
       row('Dye droplets', `${grains.droplet * 2} µm`)]

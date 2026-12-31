@@ -366,6 +366,7 @@ function refresh() {
   $('open').disabled = $('add').disabled = busy || lamp && !run
   // An exposed sheet stays what it is. Another negative may follow on it.
   for (const id of ['stock', 'paper']) { $(id).disabled = total > 0; $(id).title = total ? 'Start a new sheet to change this' : '' }
+  $('clean').disabled = !!adding
   $('tones').disabled = !!adding || !shots.some(s => s.encoded)
   $('overlapRow').hidden = shots.length < 2
   $('filename').textContent = shots.length > 1 ? `${shots[0].name} + ${shots.length - 1}` : shots[0]?.name ?? ''
@@ -379,7 +380,7 @@ function refresh() {
   const p = $('primary')
   p.disabled = busy || onBench && !lamp && !!adding || stage === 'wet' && sheet.tray === 1 && !sheet.held || (stage === 'fixed' && fixing < 1)
   const [icon, label] = onBench ? waiting ? ['stop', 'Cancel'] : run ? ['pause', 'Pause'] : ['expose', remaining ? 'Resume' : total ? 'Expose again' : 'Expose']
-    : stage === 'wet' ? ['stop', 'Stop'] : stage === 'fixed' ? ['light', 'Lights on'] : ['save', 'Save PNG']
+    : stage === 'wet' ? ['dip', 'Move to stop bath'] : stage === 'fixed' ? ['light', 'Lights on'] : ['save', 'Save PNG']
   p.querySelector('use').setAttribute('href', '#i-' + icon); p.querySelector('span').textContent = label
   $('speed').hidden = stage !== 'wet'
   $('time').disabled = $('delay').disabled = lamp
@@ -458,6 +459,7 @@ function stop() {
   run = null; refresh()
 }
 let most = 0
+const dueAt = .7 // share of the development after which the way to the stop bath lights up
 let blank = false // the tray shows this sheet, not the last one
 function develop() {
   stage = 'wet'; sharp = false; progress = soaked = 0; dips = []; blank = false; sheet.lay(engine.aspect); look('tray', 4);
@@ -575,6 +577,12 @@ async function* photographs(sources) {
   }
   if (missed.length) notice(missed.length > 1 ? 'Some files could not be opened' : 'Could not open ' + missed[0], (missed.length > 1 ? missed.join(', ') + '. ' : '') + wrong)
 }
+// How a photograph is cleaned before it meets the film. In the background it
+// takes short turns, and none while the lamp is on.
+const clean = (p, behind = false) => p.encoded && $('clean').value !== 'off' ? { key: p.source.read, strength: $('clean').value,
+  slice: behind ? 7 : 30,
+  wait: behind ? async () => { do await new Promise(requestAnimationFrame); while (run || waiting) } : null,
+  progress: behind ? null : v => { $('wait').textContent = `Cleaning ${p.source.name}, ${Math.round(v * 100)}%` } } : null
 const shotOf = p => ({ name: p.source.name, read: p.source.read, solid: p.source.solid, encoded: p.encoded, sample: p.source.sample })
 // A new negative of one photograph, or of several on top of each other.
 // keep: leave the sheet and the tools as they are.
@@ -583,8 +591,8 @@ async function load(sources, keep = false) {
   let next = []
   const ok = await prepare(sources.length > 1 ? `Reading ${sources.length} photos` : 'Preparing the negative', async () => {
     for await (const p of photographs(sources)) {
-      if (next.length) await engine.add(p.image, p.tone)
-      else await engine.load(p.image, p.dims, { ...options(), tone: p.tone, share: 1 }, { keep, more: sources.length > 1 })
+      if (next.length) await engine.add(p.image, p.tone, clean(p))
+      else await engine.load(p.image, p.dims, { ...options(), tone: p.tone, share: 1, clean: clean(p) }, { keep, more: sources.length > 1 })
       next.push(shotOf(p))
       if (sources.length > 1) $('wait').textContent = `Adding ${next.length} of ${sources.length}`
     }
@@ -610,7 +618,7 @@ async function add(sources) {
   try {
     while (queue.length) {
       for await (const p of photographs(queue.splice(0))) {
-        await engine.add(p.image, p.tone); shots.push(shotOf(p)); adding.done++; refresh()
+        await engine.add(p.image, p.tone, clean(p, true)); shots.push(shotOf(p)); adding.done++; refresh()
       }
     }
     while (run || waiting || busy) await new Promise(r => setTimeout(r, 60))
@@ -668,6 +676,8 @@ for (const id of ['film', 'paper', 'format']) $(id).onchange = async () => {
   else settings = { ...settings, format: old }
 }
 $('tones').onchange = () => reload(true)
+$('clean').value = localStorage.getItem('clean') ?? 'light'
+$('clean').onchange = () => { localStorage.setItem('clean', $('clean').value); if (shots.some(s => s.encoded)) reload(true) }
 $('overlap').onchange = () => prepare('Developing the film', () => engine.restock(options()))
 $('carrier').onchange = () => filter()
 $('stock').onchange = () => {
@@ -696,12 +706,36 @@ function watch(sent) {
     effort = limit(effort * (ms > spare * 1.15 ? .7 : ms < spare * .8 ? 1.12 : 1), .6, 40)
   })
 }
+// The way to the stop bath: an arrow from the sheet, its place in the tray, and
+// what to do there.
+function way() {
+  const held = !!sheet.held, over = held && sheet.middle()[0] > trays.gap - .45
+  const on = stage === 'wet' && !busy && engine.idle && view.distance > 1.1 && (held ? !over : sheet.lying && !sheet.tray)
+  const due = on && (held || progress >= dueAt)
+  for (const id of ['way', 'here']) { $(id).classList.toggle('on', on); $(id).classList.toggle('due', due) }
+  $('here').hidden = stage !== 'wet'
+  if (!on) return
+  const at = (x, y, z) => { const p = screen([x, y, z]); return `${p.x.toFixed(1)} ${p.y.toFixed(1)}` }, half = .5 / engine.aspect, gap = trays.gap
+  $('place').setAttribute('d', `M${[[-.5, -half], [.5, -half], [.5, half], [-.5, half]].map(([x, y]) => at(gap + x, y, 0)).join('L')}Z`)
+  $('arrow').style.display = held ? 'none' : ''
+  // It rises over the walls between the trays, as the sheet has to.
+  const from = .3, to = gap - .3
+  $('arrow').setAttribute('d', 'M' + Array.from({ length: 25 }, (_, i) => at(from + (to - from) * i / 24, -half * .62, .03 + .3 * Math.sin(Math.PI * i / 24))).join('L'))
+  const p = screen([gap, half * .12, 0]), wide = screen([gap + .42, half * .12, 0]).x - screen([gap - .42, half * .12, 0]).x
+  $('here').style.width = wide + 'px'
+  $('here').style.transform = `translate(${p.x}px,${p.y}px) translate(-50%,-50%)`
+  const [head, more] = held ? ['Lower it in here', 'Let go, or turn the wheel for a slow dip'] : ['Drag the print here', progress < 1 ? 'when the shadows look right, to hold them there' : 'Fully developed. The stop bath ends it']
+  if ($('here').firstChild.textContent !== head) $('here').firstChild.textContent = head
+  if ($('here').lastChild.textContent !== more) $('here').lastChild.textContent = more
+}
 function overlay() {
   for (const [id, x] of [['tagA', 0], ['tagB', trays.gap]]) {
     const on = room.tray && view.distance > 1.1, el = $(id)
     el.hidden = !on
     if (on) { const p = screen([x, .5 / settings.aspect + trays.margin + .1, 0]); el.style.transform = `translate(${p.x}px,${p.y}px) translate(-50%,0)` }
   }
+  $('tagA').classList.toggle('now', stage === 'wet' && !sheet.tray); $('tagB').classList.toggle('now', stage === 'fixed' || !!sheet.tray)
+  way()
   scaleBar($('scale'), view.distance < .5 ? view.distance * .597 / size.height * 250000 : 0)
   const t = selected !== null && stage === 'bench' ? motion.tools[selected] : null
   const show = !!t && t.z > .004
@@ -792,7 +826,7 @@ function frame(now) {
     if ($('primary').disabled !== locked) $('primary').disabled = locked
     const text = !engine.idle ? `Adding up the exposure, ${Math.floor(100 * (1 - left / most))}%`
       : sheet.held ? 'Lower it into the stop bath with the wheel, or let go. Whatever goes under first stops first'
-      : stopping ? 'The acid stops the developer' : progress < 1 ? 'Drag the sheet into the stop bath when the shadows look right, or press Stop' : 'Fully developed. Drag the sheet into the stop bath, or press Stop'
+      : stopping ? 'The acid stops the developer' : progress < 1 ? 'Drag the sheet into the stop bath when the shadows look right, or press Move to stop bath' : 'Fully developed. Drag the sheet into the stop bath, or press Move to stop bath'
     if ($('hint').textContent !== text) $('hint').textContent = text
     animate = true
     if (soaked >= stopSeconds) finish()

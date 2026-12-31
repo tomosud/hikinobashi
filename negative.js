@@ -3,6 +3,7 @@
 import { chromaSize, easelWeights, headTransmission, lamp, silverGrain } from './film.js'
 import { cloudSigma } from './grain.js'
 import { count } from './spectra.js'
+import { createEnlarger } from './enlarge.js'
 import { halfFloats, mipCount } from './gpu.js'
 
 // Long side of the exposed frame in millimetres.
@@ -81,10 +82,11 @@ fn at(p: vec2i) -> vec3f { return textureLoad(source,clamp(p,vec2i(0),vec2i(text
     let rebuilt = clamp(ratio*level, x, x*4.0);
     x = mix(x,rebuilt,c*smoothstep(.05,.6,dot(open,vec3f(1))));
     // Fully clipped areas have no detail left. Give them a smooth interior
-    // rising with their extent, so burning in finds a gradual tone.
+    // rising with their extent, so burning in finds a gradual tone. By how
+    // much was set with real HDR photographs.
     var depth = 0.0;
     for (var l=1.0; l<7.0; l+=1.0) { depth += textureSampleLevel(marks,smp,uv,l).a/6.0; }
-    x *= exp2(1.1*depth*depth*min(c.r,min(c.g,c.b)));
+    x *= exp2(2.0*depth*min(c.r,min(c.g,c.b)));
   }
   textureStore(dest,p,vec4f(min(x,vec3f(60000)),1));`)
 
@@ -244,6 +246,8 @@ const greySilver = 2.35 / (1 + Math.exp(1.12 * .62))
 
 export function createNegative(kit) {
   const { device, compute, texture, buffer, uniform, level, buildMips, blur, linear } = kit
+  const enlarger = createEnlarger(kit)
+  let cleaned // the last photograph after cleaning, to spare the work when only its tones change
   let stocks, curves, chroma, density, geometry, shots = 0, micron = 1
   let serial = 7 // another piece of film has other grain
   const kept = {}
@@ -267,16 +271,27 @@ export function createNegative(kit) {
   // Restored, scene-linear photograph at the working size. With `add` its light
   // joins the photographs already on this frame, so any number of them costs
   // no more memory, printing time or development than one.
-  async function load(source, width, height, tone = 1, add = false) {
+  // clean: { strength, key, ...pace } removes noise and adds detail first.
+  async function load(source, width, height, tone = 1, add = false, clean = null) {
     const trash = []
     if (add) ({ width, height } = geometry)
-    const sizeIn = [source.width, source.height]
-    const input = source.texture ?? device.createTexture({ label: 'Photograph', size: sizeIn, format: source.linear ? 'rgba32float' : 'rgba8unorm',
+    let sizeIn = [source.width, source.height]
+    let input = source.texture ?? device.createTexture({ label: 'Photograph', size: sizeIn, format: source.linear ? 'rgba32float' : 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT })
     trash.push(input)
     if (source.texture) { /* already on the GPU */ }
     else if (source.linear) device.queue.writeTexture({ texture: input }, source.linear, { bytesPerRow: source.width * 16 }, sizeIn)
     else device.queue.copyExternalImageToTexture({ source }, { texture: input }, sizeIn)
+    if (clean && !source.linear && !source.texture) {
+      if (!cleaned || cleaned.key !== clean.key || cleaned.strength !== clean.strength) {
+        cleaned?.texture.destroy(); cleaned = null
+        const k = Math.max(width, height) / Math.max(...sizeIn)
+        try {
+          cleaned = { key: clean.key, strength: clean.strength, texture: await enlarger.enlarge(input, ...sizeIn.map(v => Math.max(8, Math.round(v * k))), clean.strength, clean) }
+        } catch (error) { trash.forEach(t => t.destroy()); throw error }
+      }
+      input = cleaned.texture; sizeIn = [input.width, input.height]
+    } else { cleaned?.texture.destroy(); cleaned = null }
     let encoder = device.createCommandEncoder()
     let linearSource = input
     if (!source.linear) {

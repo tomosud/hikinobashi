@@ -145,7 +145,10 @@ export const granularity = {
   fujifilm_provia_100f: { rms: 8 }, fujifilm_velvia_100: { rms: 8 }, kodak_ektachrome_100: { rms: 8 }, kodak_kodachrome_64: { rms: 10 },
   fujifilm_pro_400h: { rms: 4 }, kodak_portra_400: { rms: 4, estimate: true }, kodak_ektar_100: { rms: 2.2, estimate: true },
 }
-const spotSide = Math.sqrt(Math.PI * 24 ** 2), spotLoss = .952 // of a 48 µm spot; the clouds on its rim blur the reading
+// Deviation of a dye cloud in micrometres. Clouds gather in clusters, about
+// 15 µm across on colour negative film, and those are what is seen as grain.
+export const cloudSigma = 3.75
+const spotSide = Math.sqrt(Math.PI * 24 ** 2), spotLoss = .908 // of a 48 µm spot; clouds of that size blur its rim
 // The black-and-white film is made up. Its grain is that of a classic ISO 400
 // film, 17 at a density of 1, and grows with the root of density as silver does.
 export const silverGrain = .017 * spotSide

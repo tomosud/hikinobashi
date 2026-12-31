@@ -316,7 +316,7 @@ export async function createEngine() {
     if (keep) { await settled(); size = { width, height } }
     else jobs = []
     await setStocks(options.film, options.paper)
-    await negative.load(source, size.width, size.height, options.tone)
+    await negative.load(source, size.width, size.height, options.tone, false, options.clean)
     if (width !== size.width || height !== size.height) { width = size.width; height = size.height; allocate() }
     format = options.format
     if (!more) await negative.develop(format, options.share)
@@ -560,7 +560,7 @@ export async function createEngine() {
   const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode], ['Soak', soakCode]])
   // Another photograph on the film in the enlarger. It shows after the film has
   // been developed again with restock().
-  const add = (source, tone) => negative.load(source, 0, 0, tone, true)
+  const add = (source, tone, clean) => negative.load(source, 0, 0, tone, true, clean)
   return { ready, device, kit, load, add, restock, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
     // Milliseconds of typical GPU time still to go.
     get left() { return jobs.reduce((t, j) => t + (j.rows - j.row) * j.each, 0) + (queue.length + (group?.list.length ?? 0)) * 12 + (open ? 12 : 0) },
