@@ -73,10 +73,17 @@ fn projected(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32, taps: i32) ->
   // Close up, the grain of the film stands on the easel as sharp as the lens
   // projects it. The paper gets the same grain.
   let film = scene.film; let small = distance(p,scene.eye.xyz)*scene.eye.w*film.x/(*f).lens.y;
-  if (small < film.z*1.6 && skip < 0 && all(ray.uv > vec2f(0)) && all(ray.uv < vec2f(1))) {
+  if (small < max(film.z*1.6,film.w*2.4) && skip < 0 && all(ray.uv > vec2f(0)) && all(ray.uv < vec2f(1))) {
     let spread = ray.radius*film.x*.5;
     let n = finer(ray.uv*film.xy,film.z,sqrt(film.w*film.w+spread*spread+.2*small*small),u32(scene.more.w)*4096u+1u);
     g *= exp(-2.302585*vec4f(n,n.x)*scene.noise);
+    // A negative is low in contrast, and its grain faint. As you look for it,
+    // it is shown with the contrast which the paper will give it. Coarser grain
+    // needs less help.
+    let times = max(1.0,film.w/select(${silverSigma},${cloudSigma},scene.extra.y > .5));
+    let grain = max(film.w,2.0); let near = (1.0-smoothstep(.8,2.4,small/grain))/(1.0+pow(spread/(2.0*grain),2.0));
+    let around = max(vec4f(1e-5),textureSampleLevel(glow,smp,ray.uv,log2(max(2.0,14.0*grain/film.z))));
+    g *= pow(clamp(g/around,vec4f(.05),vec4f(20)),vec4f(1.6*near/pow(times,1.5)));
   }
   return seen(g)*ray.gain*lamp*scene.look.z*visibleAlong(p,p,vec3f(0,0,(*f).lens.x),(*f).lens.w,.0004,f,skip,true);
 }
@@ -575,7 +582,7 @@ export function createScene(engine, canvas) {
       room.lamp, room.safe, room.white, room.time, mode, room.tray, room.exposure, engine.aspect,
       room.ripple, Number(!!state.color), room.head, room.selected ?? -1,
       ...room.carry ?? new Sheet(engine.aspect).shape(), Math.min(.01, view.distance * .2), canvas.width, canvas.height, film.seed,
-      ...close, film.width, film.height, film.micron, state.color ? cloudSigma : silverSigma, ...film.noise])
+      ...close, film.width, film.height, film.micron, (state.color ? cloudSigma : silverSigma) * film.grain.size, ...film.noise])
     data.set(packFrame(room.tools ? state : { ...state, tools: [] }), head)
     // Close to the paper there is hardly any lit air left to look through.
     // Seen from overhead the cone would only veil the picture on the paper.

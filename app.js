@@ -35,7 +35,7 @@ let progress = 0, fixing = 0, png = null
 let dirty = true, clock = performance.now(), last = clock
 
 const state = () => ({ ...settings, ...motion.pose() })
-const options = () => ({ film: $('film').value, paper: $('paper').value, format: settings.format,
+const options = () => ({ film: $('film').value, paper: $('paper').value, format: settings.format, grain: $('grain').value,
   share: $('overlap').value === 'average' ? 1 / Math.max(1, engine.negative.shots) : 1 })
 
 function notice(title, message) {
@@ -403,9 +403,9 @@ async function about() {
   $('card').hidden = !open
   const stocks = engine?.negative.stocks
   if (!open || !stocks) return
-  if (mono) { $('card').innerHTML = describeMono($('grade').value); return }
+  if (mono) { $('card').innerHTML = describeMono($('grade').value, engine.negative.look().grain); return }
   const keys = [f.value, p.value], raw = await Promise.all(keys.map(profile))
-  if (keys[0] === f.value && keys[1] === p.value) $('card').innerHTML = [f, p].map((s, i) => describe(keys[i], s.selectedOptions[0].text, raw[i], i ? stocks.paper : stocks.film)).join('')
+  if (keys[0] === f.value && keys[1] === p.value) $('card').innerHTML = [f, p].map((s, i) => describe(keys[i], s.selectedOptions[0].text, raw[i], i ? stocks.paper : stocks.film, engine.negative.look().grain)).join('')
 }
 $('about').onclick = () => { $('about').setAttribute('aria-expanded', $('about').getAttribute('aria-expanded') !== 'true'); about() }
 function setTime(t) { timer = limit(Math.round((Number(t) || timer) * 100) / 100, .05, 99.99); remaining = 0; refresh() }
@@ -681,6 +681,8 @@ for (const id of ['clean', 'detail']) {
   $(id).onchange = () => { localStorage.setItem('photo ' + id, $(id).value); if (shots.some(s => s.encoded)) reload(true) }
 }
 $('overlap').onchange = () => prepare('Developing the film', () => engine.restock(options()))
+$('grain').value = localStorage.getItem('grain') ?? 'own'
+$('grain').onchange = () => { localStorage.setItem('grain', $('grain').value); prepare('Developing the film', () => engine.restock(options())) }
 $('carrier').onchange = () => filter()
 $('stock').onchange = () => {
   settings = { ...settings, color: $('stock').value === 'color' }

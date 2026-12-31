@@ -42,6 +42,10 @@ export const printWeights = viewingWeights(D50)
 export const luma = [.2126729, .7151522, .072175]
 // Tungsten halogen, 3400 K, behind heat-absorbing glass.
 export const lamp = planck(3400).map((v, i) => v * heatGlass[i])
+// The enlarging lens draws each wavelength at a slightly different size. Green
+// is the reference. fringe: the largest difference, at 1 in lensColour.
+export const fringe = 8e-4
+export const lensColour = wavelengths.map(nm => Math.max(-1, Math.min(1, ((1000 / nm) ** 2 - (1000 / 546) ** 2) / 1.8)))
 // The eye is only partly adapted to the lamp in a dark room.
 const eye = lamp.map((v, i) => Math.pow(v, .62) * Math.pow(planck(5000)[i], .38))
 export const easelWeights = (() => {
@@ -149,6 +153,10 @@ export const granularity = {
 // Deviation of a dye cloud in micrometres. Clouds gather in clusters, about
 // 15 µm across on colour negative film, and those are what is seen as grain.
 export const cloudSigma = 3.75
+// Coarser grain on request. size: clouds this many times larger. strength: the
+// noise which many of them leave in an area. More strength than size means
+// fewer clouds, each standing out more.
+export const grains = { own: { size: 1, strength: 1 }, coarse: { size: 2, strength: 3 }, rough: { size: 3.5, strength: 7 }, extreme: { size: 6, strength: 14 } }
 const spotSide = Math.sqrt(Math.PI * 24 ** 2), spotLoss = .908 // of a 48 µm spot; clouds of that size blur its rim
 // The black-and-white film is made up. Its grain is that of a classic ISO 400
 // film, 17 at a density of 1, and grows with the root of density as silver does.

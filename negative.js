@@ -1,6 +1,6 @@
 // Photograph → restored scene light → exposed emulsion → developed negative.
 // All spatial emulsion effects use the physical size of the film frame.
-import { chromaSize, easelWeights, headTransmission, lamp, silverGrain } from './film.js'
+import { chromaSize, easelWeights, fringe, grains, headTransmission, lamp, lensColour, silverGrain } from './film.js'
 import { cloudSigma } from './grain.js'
 import { count } from './spectra.js'
 import { createEnlarger } from './enlarge.js'
@@ -190,7 +190,8 @@ fn noise(q: vec2i, layer: u32) -> vec4f {
   // Dye clouds: a random number in each layer and pixel, soft over its
   // neighbours. See film.js for how much, and grain.js for what lies between.
   let b = k[1].z; var g = vec4f(0); var energy = 0.0;
-  for (var j=-2; j<=2; j++) { for (var i=-2; i<=2; i++) {
+  let wide = clamp(i32(ceil(3.4*b)),1,9);
+  for (var j=-wide; j<=wide; j++) { for (var i=-wide; i<=wide; i++) {
     let w = exp(-.5*f32(i*i+j*j)/(b*b)); if (w < .004) { continue; }
     g += w*noise(p+vec2i(i,j),u32(k[1].w)); energy += w;
   }}
@@ -223,23 +224,28 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
   let corner = k[0].y*1.5;
   let inner = q+vec2f(k[0].y+corner);
   let edge = length(max(inner,vec2f(0)))+min(0.0,max(inner.x,inner.y))-corner+ragged*rough;
-  let open = smoothstep(.00042,-.00042,edge);
+  // Red and blue light draw the picture a trace smaller and larger than green.
+  let far = select(abs(uv.x-.5),abs(uv.y-.5)*shape.y,q.y > q.x)*${fringe};
+  let open = smoothstep(vec3f(.00042),vec3f(-.00042),edge+vec3f(0,-far,far));
   // Glancing light from the metal rim makes a thin, uneven brighter line.
   let rim = exp(-pow((edge+.0011)/.0008,2.0))*(.34+.5*wave(along*31.0));
   // A filed carrier also passes the rebate outside the frame: clear on a
   // negative, black on a slide.
   let film_edge = max(q.x,q.y)+k[0].w;
   let rebate = select(0.0,smoothstep(-.0004,.0004,film_edge),k[0].w > 0.0);
-  let dye = mix(d.rgb,k[2].rgb,rebate);
+  let dye = mix(d.rgb,k[2].rgb,rebate); let shift = (uv-.5)*${fringe};
+  let blue = mix(textureSampleLevel(density,smp,uv-shift,0.0).rgb,k[2].rgb,rebate);
+  let red = mix(textureSampleLevel(density,smp,uv+shift,0.0).rgb,k[2].rgb,rebate);
   var total = vec3f(0); var level = 0.0;
   for (var i=0u; i<${count}u; i++) {
     let a = bands[i*2u]; let w = bands[i*2u+1u];
-    let t = exp(-dot(a.rgb,dye)-a.w);
-    total += w.rgb*t;
+    let s = abs(w.w); let blueish = w.w > 0.0;
+    let t = exp(-dot(a.rgb,mix(dye,select(red,blue,blueish),s))-a.w);
+    total += w.rgb*t*mix(open.x,select(open.z,open.y,blueish),s);
   }
   let mono = exp(-2.302585*mix(d.a,0.0,rebate));
-  ${view ? 'textureStore(dest,p,vec4f(total*k[1].x,mono)*open*(1.0+rim));'
-         : 'textureStore(dest,p,min(vec4f(60000),vec4f(total*k[1].x,mono*k[1].y)*open*(1.0+rim)));'}`))
+  ${view ? 'textureStore(dest,p,vec4f(total*k[1].x,mono*open.x)*(1.0+rim));'
+         : 'textureStore(dest,p,min(vec4f(60000),vec4f(total*k[1].x,mono*k[1].y*open.x)*(1.0+rim)));'}`))
   .replace('id: vec3u) {', 'at: vec3u) {\n  let id = at+vec3u(0,u32(k[1].z),0);')
 // Mean silver density of an 18.4% grey card in the emulsion above.
 const greySilver = 2.35 / (1 + Math.exp(1.12 * .62))
@@ -249,6 +255,7 @@ export function createNegative(kit) {
   const enlarger = createEnlarger(kit)
   let cleaned // the last photograph after cleaning, to spare the work when only its tones change
   let stocks, curves, chroma, density, geometry, shots = 0, micron = 1
+  let coarse = grains.own // how much larger the grain is than the film's own
   let serial = 7 // another piece of film has other grain
   const kept = {}
 
@@ -337,8 +344,8 @@ export function createNegative(kit) {
     const scatter = uniform([.76, .65, .67, .7, ...film.halation, .02, Math.min(.33, .5 * (2.1 / micron) ** 2), ...Array(7).fill(0)])
     trash.push(scatter)
     compute(encoder, 'Scatter and halation', scatterCode, [raw, exposed, wide(9.8), wide(23), wide(65), wide(92), wide(113), linear, scatter], width, height)
-    const grain = 1 / micron
-    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain / micron, Math.max(.3, cloudSigma / micron), serial, ...film.top, 0, 0, 0, 0, 0])
+    const grain = coarse.strength / micron
+    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain * coarse.strength / micron, Math.max(.3, cloudSigma * coarse.size / micron), serial, ...film.top, 0, 0, 0, 0, 0])
     trash.push(settings)
     const release = uniform([film.range[0], film.range[1], film.size, 0, 0, 0, 0, 0, ...film.couplers.flatMap(r => [...r, 0])])
     trash.push(release)
@@ -360,6 +367,7 @@ export function createNegative(kit) {
         data[i * 8 + 4 + c] = weights[c][i] * head[i] * on
       }
       data[i * 8 + 3] = film.base[i] * Math.LN10
+      data[i * 8 + 7] = lensColour[i]
     }
     return buffer(data)
   }
@@ -390,7 +398,7 @@ export function createNegative(kit) {
     const { width } = geometry, { pack, filed = false, level: lampLevel = 1 } = job
     job.bands ??= bandsOf(stocks.paper.sensitivity.map(s => s.map((v, i) => v * lamp[i])), pack)
     const k = settings(filed, stocks.gain * lampLevel, 10 ** greySilver, row), done = [k]
-    compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0), job.bands, null, k], width, rows)
+    compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0), job.bands, linear, k], width, rows)
     if (last) { buildMips(encoder, kept.light); done.push(job.bands) }
     return done
   }
@@ -399,10 +407,11 @@ export function createNegative(kit) {
   // of a grey card.
   const look = () => {
     const { film } = stocks, i = Math.round(-film.range[0] / (film.range[1] - film.range[0]) * (film.size - 1))
-    return { micron, width: geometry.width * micron, height: geometry.height * micron, seed: serial,
-      noise: [...film.curves.subarray(i * 12 + 8, i * 12 + 11), silverGrain * Math.sqrt(greySilver)] }
+    return { micron, width: geometry.width * micron, height: geometry.height * micron, seed: serial, grain: coarse,
+      noise: [...film.curves.subarray(i * 12 + 8, i * 12 + 11), silverGrain * Math.sqrt(greySilver)].map(v => v * coarse.strength) }
   }
-  return { setStocks, load, develop, project, show, ready, look,
+  const coarsen = (key = 'own') => { coarse = grains[key] }
+  return { setStocks, coarsen, load, develop, project, show, ready, look,
     get shots() { return shots }, get draft() { return shown === 'draft' },
     get light() { return kept.light }, get glow() { return kept[shown] }, get scene() { return kept.scene },
     get fit() { return geometry?.fit ?? [1, 1] },

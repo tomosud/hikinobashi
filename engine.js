@@ -245,7 +245,7 @@ export const headOffset = s => [0, -40 * (s.tint ?? 0), -40 * (s.warm ?? 0)]
 // For a point of the sheet: its place on the film, how far the lens spreads a
 // point there (deviation², µm on the film), and the light. As image() in optics.js.
 export function filmSpot(s, film) {
-  const e = enlargerOf(s), c = Math.cos(s.angle), n = Math.sin(s.angle), aspect = s.aspect, cloud = s.color ? cloudSigma : silverSigma
+  const e = enlargerOf(s), c = Math.cos(s.angle), n = Math.sin(s.angle), aspect = s.aspect, cloud = (s.color ? cloudSigma : silverSigma) * (film.grain?.size ?? 1)
   return (u, v) => {
     const [a, b, z] = deform(u, v, aspect, s.bend), x = a - .5, y = (b - .5) / aspect, px = s.x + c * x - n * y, py = s.y + n * x + c * y
     const drop = e.height - z, k = e.height / drop / s.zoom
@@ -320,6 +320,7 @@ export async function createEngine() {
     if (keep) { await settled(); size = { width, height } }
     else jobs = []
     await setStocks(options.film, options.paper)
+    negative.coarsen(options.grain)
     await negative.load(source, size.width, size.height, options.tone, false, options.clean)
     if (width !== size.width || height !== size.height) { width = size.width; height = size.height; allocate() }
     format = options.format
@@ -336,6 +337,7 @@ export async function createEngine() {
   async function restock(options) {
     await settled()
     await setStocks(options.film, options.paper)
+    negative.coarsen(options.grain)
     format = options.format
     await negative.develop(format, options.share)
     lit = null
@@ -538,8 +540,8 @@ export async function createEngine() {
   // What a magnifier finds on this print. See grain.js.
   let noise = { key: '' }
   function grain(traces, state) {
-    const stocks = negative.stocks, key = [stockKey, state.color, state.grade, stocks.pack.map(v => v.toFixed(1))].join('/')
-    if (key !== noise.key) noise = { key, table: printNoise(stocks, state), dyes: dyeBands(stocks.paper, state.color) }
+    const stocks = negative.stocks, key = [stockKey, state.color, state.grade, stocks.pack.map(v => v.toFixed(1)), negative.look().grain.strength].join('/')
+    if (key !== noise.key) noise = { key, table: printNoise(stocks, state, negative.look().grain.strength), dyes: dyeBands(stocks.paper, state.color) }
     return grainOf(traces, { micron: negative.look().micron, pitch: 250000 / width, table: noise.table, dyes: noise.dyes, color: state.color, seed: Math.floor(seed * 4096) })
   }
   // Note where on the film the light for each part of the sheet comes from.

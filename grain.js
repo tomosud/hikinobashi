@@ -76,7 +76,7 @@ const crossing = (xs, v) => {
 const at = (list, t) => { const i = Math.min(list.length - 2, Math.floor(t)), f = t - i; return list[i].map((v, k) => v * (1 - f) + list[i + 1][k] * f) }
 // Change of the print's R, G, B density for noise in each film layer, times
 // that noise, for a grey of every density. For 1 µm² of film.
-export function printNoise({ film, paper: sheet, pack, gain }, { color, grade }) {
+export function printNoise({ film, paper: sheet, pack, gain }, { color, grade }, strength = 1) {
   const ramp = []
   if (color) {
     const head = headTransmission(pack)
@@ -99,7 +99,7 @@ export function printNoise({ film, paper: sheet, pack, gain }, { color, grade })
   }
   return L.flatMap(c => {
     const xs = ramp.map(r => r.density[c]), rows = ramp.map(r => r.noise[c])
-    return Array.from({ length: levels }, (_, i) => at(rows, crossing(xs, i * levelStep)).map(v => Number(v.toFixed(4))))
+    return Array.from({ length: levels }, (_, i) => at(rows, crossing(xs, i * levelStep)).map(v => Number((v * strength).toFixed(4))))
   })
 }
 // How much each dye of the paper darkens R, G and B, next to its main band.

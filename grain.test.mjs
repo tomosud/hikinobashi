@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { granularity, headTransmission, neutralPack, prepareFilm, preparePaper } from './film.js'
+import { grains, granularity, headTransmission, lensColour, neutralPack, prepareFilm, preparePaper } from './film.js'
 import { cloudSigma, cloudStrength, dropletArea, dyeBands, grainFloats, grainOf, layerAbsorption, levels, newTrace, packGrain, paper, printNoise, silverArea, trace, usualGrain } from './grain.js'
 import { filmSpot } from './engine.js'
 import { flatSheet } from './geometry.js'
@@ -64,6 +64,20 @@ test('dense grain prints light from a negative and dark from a slide', async () 
     for (const [c, row] of dyeBands(p, true).entries()) assert.equal(row[c], 1)
   }
   assert.ok(headTransmission([0, 0, 0]).every(v => v > 0))
+})
+test('coarser grain is larger and stronger, on the easel as on the paper', async () => {
+  const list = Object.values(grains)
+  list.slice(1).forEach((g, i) => assert.ok(g.size > list[i].size && g.strength / g.size > list[i].strength / list[i].size))
+  assert.deepEqual(grains.own, { size: 1, strength: 1 })
+  const spread = grain => filmSpot(pose, { ...film, grain })(.5, .5)[2]
+  assert.ok(Math.abs(spread(grains.rough) - spread(grains.own) - cloudSigma ** 2 * (grains.rough.size ** 2 - 1)) < 1e-6)
+  const f = prepareFilm(await profile('kodak_portra_400')), p = preparePaper(await profile('kodak_portra_endura')), n = neutralPack(f, p)
+  const [a, b] = [1, 3].map(s => printNoise({ film: f, paper: p, ...n }, { color: true }, s))
+  assert.ok(Math.abs(b[6][0] / a[6][0] - 3) < .01)
+})
+test('the lens spreads the colours to both sides of green', () => {
+  assert.ok(lensColour.every((v, i) => Math.abs(v) <= 1 && (!i || v <= lensColour[i - 1])))
+  assert.ok(lensColour[0] === 1 && lensColour.at(-1) < -.5)
 })
 test('every film and paper has a description', async () => {
   const page = await readFile(new URL('./index.html', import.meta.url), 'utf8')

@@ -56,10 +56,10 @@ function sensitivity({ data }) {
   return [0, 1, 2].map(c => wavelengths.slice(a, b + 1).map((_, i) => [i / (b - a), 10 ** ((data.log_sensitivity[a + i][c] ?? -9) - peak[c])]))
 }
 const row = (name, value) => `<div><dt>${name}</dt><dd>${value}</dd></div>`
-export function describe(key, name, profile, prepared) {
+export function describe(key, name, profile, prepared, coarse = { size: 1, strength: 1 }) {
   const [kind, note] = notes[key], f = facts(profile, prepared), g = granularity[key], film = profile.info.stage === 'filming'
   const list = film ? [
-    row('Granularity', `RMS ${g.rms}${g.estimate ? ', estimated' : ''}`), row('Dye clouds', `${cloudSigma * 4} µm`),
+    row('Granularity', `RMS ${g.rms}${g.estimate ? ', estimated' : ''}${coarse.strength > 1 ? `, made ${coarse.strength}× stronger` : ''}`), row('Dye clouds', `${cloudSigma * 4 * coarse.size} µm`),
     row('Contrast', f.contrast.toFixed(2)), row('Range', `${f.stops.toFixed(0)} stops`)]
     : [row('Contrast', f.contrast.toFixed(1)), row('Range', `${f.stops.toFixed(1)} stops`), row('Black', `density ${f.black.toFixed(1)}`),
       row('Dye droplets', `${grains.droplet * 2} µm`)]
@@ -67,4 +67,4 @@ export function describe(key, name, profile, prepared) {
     ${plot('Density', 'less light', 'more light', curves(profile), 'Density of the three layers against exposure')}
     ${plot('Sensitivity', '380 nm', '720 nm', sensitivity(profile), 'Sensitivity of the three layers against wavelength')}</section>`
 }
-export const describeMono = grade => `<section><h3>B&amp;W</h3><p>${notes.mono.join('. ').replace('&', '&amp;')}</p><dl>${row('Granularity', 'RMS 17')}${row('Paper grade', grade)}${row('Paper grains', `${grains.silver * 2} µm`)}</dl></section>`
+export const describeMono = (grade, coarse = { size: 1, strength: 1 }) => `<section><h3>B&amp;W</h3><p>${notes.mono.join('. ').replace('&', '&amp;')}</p><dl>${row('Granularity', 'RMS 17' + (coarse.strength > 1 ? `, made ${coarse.strength}× stronger` : ''))}${row('Paper grade', grade)}${row('Paper grains', `${grains.silver * 2} µm`)}</dl></section>`
