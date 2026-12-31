@@ -112,7 +112,7 @@ body:not([data-stage=bench]) #dock{left:50%}
 body.lit #timer input{color:var(--safe)}
 #bath{display:flex;align-items:center;gap:10px;padding:0 6px}
 #phase{font-weight:400;min-width:82px}
-.scale{position:absolute;left:16px;bottom:16px;padding:0 0 3px;border:solid #fffc;border-width:0 1px 1px;height:20px;color:#fff;font-size:12px;line-height:14px;text-align:center;white-space:nowrap;text-shadow:0 0 3px #000,0 0 6px #000;pointer-events:none;font-variant-numeric:tabular-nums}
+.scale{position:absolute;left:16px;bottom:16px;padding:0 0 3px;border:solid #fffc;border-width:0 1px 1px;height:20px;color:#fff;font-size:12px;line-height:14px;text-align:center;white-space:nowrap;background:#0009;border-radius:3px 3px 0 0;pointer-events:none;font-variant-numeric:tabular-nums}
 .tag{position:absolute;left:0;top:0;color:#c9543c;opacity:.75;pointer-events:none;letter-spacing:.2em;white-space:nowrap}
 .tag i{font-style:normal;margin-right:.7em;opacity:.7}
 .tag.now{color:#ffb7a2;opacity:1}
@@ -150,7 +150,10 @@ dialog p{margin:10px 0;color:var(--dim)}
 .close{float:right;font-size:20px;line-height:1;padding:2px 8px}
 dl{display:grid;grid-template-columns:104px 1fr;gap:7px 12px;margin:0}
 dt{color:var(--bright);padding-top:1px}dd{margin:0}
-#manual{max-width:720px;max-height:calc(100vh - 40px);scrollbar-width:thin}
+#manual{max-width:720px;max-height:calc(100vh - 40px);scrollbar-width:thin;padding-top:0}
+#manual>header{position:sticky;top:0;z-index:1;display:flex;align-items:center;gap:14px;margin:0 -24px 12px;padding:12px 24px;background:#161616;border-bottom:1px solid var(--line)}
+#manual h2{margin:0}
+#manual .close{float:none;font-size:inherit;line-height:inherit;padding:5px 12px;border-color:#444}
 #viewer{width:100vw;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:#0b0b0b}
 #viewer[open]{display:grid;grid-template-rows:38px 1fr}
 #collection{overflow:auto;padding:16px}
@@ -186,10 +189,11 @@ dt{color:var(--bright);padding-top:1px}dd{margin:0}
 #menu{position:absolute;left:0;top:0;width:236px;padding:12px 14px;background:var(--metal);box-shadow:var(--edge);border:1px solid var(--line);border-radius:6px;font-size:12.5px;z-index:3}
 #menu b{display:block;font-size:14px;font-weight:600;color:var(--bright);margin-bottom:8px}
 #menuMask,#menuCel{padding-bottom:10px;border-bottom:1px solid var(--line);margin-bottom:10px}
-#negative,#celPick,#celLogo,#celOff{width:100%;border-color:#444}
+#negative,#celTurn,#celPick,#celLogo,#celOff{width:100%;border-color:#444}
 #celOff{margin-top:6px}
+#celPick{margin-top:6px}
 #menuCel small{overflow-wrap:anywhere}
-#negative[aria-pressed=true]{background:#d9d7d1;color:#111;border-color:#d9d7d1}
+#negative[aria-pressed=true],#celTurn[aria-pressed=true]{background:#d9d7d1;color:#111;border-color:#d9d7d1}
 #menu small{display:block;margin:4px 0 10px;color:var(--dim);font-size:12px;line-height:1.3}
 #menu label{display:grid;grid-template-columns:1fr auto;gap:3px 8px}
 #menu output{color:var(--dim);font-variant-numeric:tabular-nums}

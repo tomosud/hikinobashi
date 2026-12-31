@@ -1,8 +1,9 @@
 // The darkroom bench in 3D. It shares the lens, paper and tool geometry with
 // the exposure, so shadows, focus and falloff on screen are the ones printed.
 // World units are paper widths: x right, y toward you, z up.
-import { celAt, celKind, frameFloats, gelKind, opticsWGSL, shapes, toolSlots } from './optics.js'
+import { celKind, frameFloats, gelKind, opticsWGSL, shapes } from './optics.js'
 import { firstKind } from './plants.js'
+import { celMany, celWGSL } from './gels.js'
 import { packFrame } from './engine.js'
 import { bathWGSL, Sheet } from './bath.js'
 import { axes, closeUp, lookAt, onto, surfaceWGSL, warpHeight, warpSlope } from './surface.js'
@@ -33,10 +34,10 @@ struct Scene {
 @group(0) @binding(7) var plantEdge: texture_2d_array<f32>;
 @group(0) @binding(8) var plantSoft: texture_2d_array<f32>;
 @group(0) @binding(9) var plantSmp: sampler;
-@group(0) @binding(10) var celPicture: texture_2d<f32>;
-fn celSheet() -> Cel { return scene.frame.cel; }
+${celWGSL(10)}
+fn celSheet(id: i32) -> Cel { return scene.frame.cels[id]; }
 fn toolAt(i: i32) -> Tool { return scene.frame.tools[i]; }
-fn toolCount() -> i32 { return ${toolSlots}; }
+fn toolCount() -> i32 { return i32(scene.frame.pose.film.y); }
 const FAR = 40.0;
 const CLOSE = ${closeUp};
 fn clip(p: vec3f) -> vec4f {
@@ -398,18 +399,19 @@ struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p:
 fn faceAt(uv: vec2f, t: Tool) -> vec3f {
   var q: vec3f;
   if (i32(t.b.w) == ${gelKind}) { q = vec3f((uv-.5)*vec2f(.26,.2)*t.a.w,0); }
-  else { let c = scene.frame.cel; q = celFace(uv,c.shape.x,c.corners,c.edges,c.sides.zw,c.sides.x)*c.shape.y*t.a.w; }
+  else { let c = scene.frame.cels[i32(t.e.w)]; q = celFace(uv,c.shape.x,c.corners,c.edges,c.sides.zw,c.sides.x)*c.shape.y*t.a.w; }
   return t.a.xyz+vec3f(t.b.x*q.x-t.b.y*q.y,t.b.y*q.x+t.b.x*q.y,q.z);
 }
 @vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> V {
   let corner = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(0,1),vec2f(1,0),vec2f(1,1))[i%6u];
   let cell = i/6u; let uv = (vec2f(f32(cell%${panes}u),f32(cell/${panes}u))+corner)/${panes}.0; let t = scene.frame.tools[id];
   let p = faceAt(uv,t); let e = .002; let n = cross(faceAt(uv+vec2f(e,0),t)-faceAt(uv-vec2f(e,0),t),faceAt(uv+vec2f(0,e),t)-faceAt(uv-vec2f(0,e),t));
-  return V(clip(p+vec3f(0,0,.0006)),uv,p,normalize(n*sign(n.z+1e-12)),id);
+  // Sheets at one height lie on each other in the order of their numbers.
+  return V(clip(p+vec3f(0,0,.0006+.00015*f32(id))),uv,p,normalize(n*sign(n.z+1e-12)),id);
 }
 fn painted(v: V, dx: vec2f, dy: vec2f) -> vec4f {
   if (i32(scene.frame.tools[v.id].b.w) == ${gelKind}) { let w = gelBands(i32(scene.frame.tools[v.id].e.z)); return vec4f(saturate(TO_SEEN*w),1); }
-  return textureSampleGrad(celPicture,fine,v.uv,dx,dy);
+  let id = i32(scene.frame.tools[v.id].e.w); return celFine(id,fine,v.uv,dx,dy,scene.frame.cels[id].shape.w);
 }
 @fragment fn through(v: V) -> @location(0) vec4f {
   let s = painted(v,dpdx(v.uv),dpdy(v.uv)); let ray = normalize(v.p-scene.eye.xyz); let steep = abs(dot(normalize(v.n),ray));
@@ -419,16 +421,16 @@ fn painted(v: V, dx: vec2f, dy: vec2f) -> vec4f {
   return vec4f(mix(max(s.rgb+1.0-s.a,vec3f(.004)),vec3f(1),.4*raised)*clearFilm(steep),1);
 }
 // Peg holes in the clear strip on top: a round one between two slots.
-fn peg(v: vec2f) -> f32 {
+fn peg(v: vec2f, c: f32) -> f32 {
   // In lengths of the longer side of the cel.
-  let c = scene.frame.cel.shape.x; let q = vec2f((v.x-.5)*min(1.0,c),v.y*min(1.0,1.0/c)-.043);
+  let q = vec2f((v.x-.5)*min(1.0,c),v.y*min(1.0,1.0/c)-.043);
   return min(length(q)-.0115,length(vec2f(max(0.0,abs(abs(q.x)-.19)-.017),q.y))-.0085);
 }
 @fragment fn shine(v: V) -> @location(0) vec4f {
-  let dx = dpdx(v.uv); let dy = dpdy(v.uv); let s = painted(v,dx,dy); var f = scene.frame.pose; let t = scene.frame.tools[v.id]; let id = i32(v.id); let gel = i32(t.b.w) == ${gelKind};
+  let dx = dpdx(v.uv); let dy = dpdy(v.uv); let s = painted(v,dx,dy); var f = scene.frame.pose; let t = scene.frame.tools[v.id]; let id = i32(v.id); let gel = i32(t.b.w) == ${gelKind}; let one = i32(t.e.w); let shape = scene.frame.cels[one].shape;
   let ray = normalize(v.p-scene.eye.xyz); var n = normalize(v.n); let flip = select(1.0,-1.0,dot(n,ray) > 0.0); n *= flip;
   let pixel = distance(v.p,scene.eye.xyz)*scene.eye.w; let up = n*sign(n.z+1e-6);
-  let wide = vec2f(1.0,1.0/scene.frame.cel.shape.x)*scene.frame.cel.shape.y; let size = select(wide,vec2f(.26,.2),gel)*t.a.w;
+  let wide = vec2f(1.0,1.0/shape.x)*shape.y; let size = select(wide,vec2f(.26,.2),gel)*t.a.w;
   // Film is never quite flat, so what it mirrors sways a little.
   let q = v.uv*size; let e = .004; let wave = vec2f(soft(q*14.0+vec2f(e,0)*14.0)-soft(q*14.0-vec2f(e,0)*14.0),soft(q*14.0+vec2f(0,e)*14.0)-soft(q*14.0-vec2f(0,e)*14.0))/(2.0*e)*.0035;
   var bump = vec2f(0); var body = s.rgb*.05+.004;
@@ -436,8 +438,8 @@ fn peg(v: vec2f) -> f32 {
     // Opaque paint on the film: flat and even, thicker where a colour ends, so
     // its edges stand up and catch the lamp.
     let step = max(vec2f(.0011)/wide,(abs(dx)+abs(dy))); let g = vec3f(.45,.45,.45);
-    let l = textureSampleGrad(celPicture,fine,v.uv-vec2f(step.x,0),dx,dy); let r = textureSampleGrad(celPicture,fine,v.uv+vec2f(step.x,0),dx,dy);
-    let o = textureSampleGrad(celPicture,fine,v.uv-vec2f(0,step.y),dx,dy); let u = textureSampleGrad(celPicture,fine,v.uv+vec2f(0,step.y),dx,dy);
+    let l = celFine(one,fine,v.uv-vec2f(step.x,0),dx,dy,0.0); let r = celFine(one,fine,v.uv+vec2f(step.x,0),dx,dy,0.0);
+    let o = celFine(one,fine,v.uv-vec2f(0,step.y),dx,dy,0.0); let u = celFine(one,fine,v.uv+vec2f(0,step.y),dx,dy,0.0);
     bump = vec2f(r.a-l.a+dot(r.rgb-l.rgb,g)*.5,u.a-o.a+dot(u.rgb-o.rgb,g)*.5)*.30*smoothstep(.006,.0012,pixel);
     let grain = .97+.06*soft(q*vec2f(700.0,520.0)); body = s.rgb*.34*grain+.018*s.a+.004;
   }
@@ -450,7 +452,7 @@ fn peg(v: vec2f) -> f32 {
   c += SAFE*scene.room.y*(pow(h,420.0)*1.3+pow(h,34.0)*.10+grazing*.55*room)+vec3f(scene.room.z*pow(h,60.0)*.2);
   // The cut edge catches light, more so on the sheet in hand.
   let near = min(v.uv,1.0-v.uv)*size; let line = max(.0016,pixel*1.6); var rim = 1.0-smoothstep(0.0,line,min(near.x,near.y));
-  if (!gel) { let d = abs(peg(v.uv)*scene.frame.cel.shape.y/min(1.0,scene.frame.cel.shape.x)*t.a.w); rim = max(rim,.8*(1.0-smoothstep(0.0,max(.0011,pixel*1.4),d))); }
+  if (!gel) { let d = abs(peg(v.uv,shape.x)*shape.y/min(1.0,shape.x)*t.a.w); rim = max(rim,.8*(1.0-smoothstep(0.0,max(.0011,pixel*1.4),d))); }
   c += (vec3f(select(.035,.13,id == i32(scene.extra.w)))+SAFE*.09*scene.room.y)*rim*(1.0-scene.room.z*.6);
   // Paint covers what is behind it a little more than its colour alone would.
   return vec4f(c,max(rim*.25,select(.22*s.a,0.0,gel)*(1.0-.6*smoothstep(.008,.07,t.a.z))));
@@ -579,7 +581,7 @@ export function createScene(engine, canvas) {
     { binding: 0, visibility: 3, buffer: { type: 'read-only-storage' } },
     { binding: 1, visibility: 3, sampler: {} },
     ...[2, 3, 4].map(binding => ({ binding, visibility: 2, texture: {} })),
-    { binding: 5, visibility: 2, sampler: {} }, { binding: 10, visibility: 2, texture: {} },
+    { binding: 5, visibility: 2, sampler: {} }, ...Array.from({ length: celMany }, (_, i) => 10 + i).map(binding => ({ binding, visibility: 2, texture: { viewDimension: '2d-array' } })),
     { binding: 6, visibility: 2, buffer: { type: 'read-only-storage' } },
     ...[7, 8].map(binding => ({ binding, visibility: 2, texture: { viewDimension: '2d-array' } })), { binding: 9, visibility: 2, sampler: {} },
   ] })
@@ -679,7 +681,7 @@ export function createScene(engine, canvas) {
     const haze = room.beam ? Math.max(0, Math.min(1, view.distance - .8)) * Math.max(0, Math.min(1, (1.4 - view.pitch) / .5)) : 0
     data[head + 14] = haze
     device.queue.writeBuffer(uniforms, 0, data)
-    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }, engine.plants.edge.createView(), engine.plants.soft.createView(), kit.linear, engine.cel.createView()]
+    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }, engine.plants.edge.createView(), engine.plants.soft.createView(), kit.linear, ...engine.cels]
       .map((resource, binding) => ({ binding, resource })) })
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginRenderPass({
@@ -706,7 +708,7 @@ export function createScene(engine, canvas) {
       if (x1 > x0 && y1 > y0) { pass.setScissorRect(x0, y0, x1 - x0, y1 - y0); pass.draw(3); pass.setScissorRect(0, 0, w, tall) }
     }
     if (room.tools && toolP) {
-      const order = state.tools.map((t, i) => ({ t, i })).filter(({ t }) => t && !t.away)
+      const order = state.tools.map((t, i) => ({ t, i })).filter(({ t }) => t)
         .map(({ t, i }) => ({ i, d: Math.hypot(t.x - l.eye[0], t.y - l.eye[1], t.z - l.eye[2]) })).sort((a, b) => b.d - a.d)
       for (const { i } of order) {
         if (!shapes[i].film) { pass.setPipeline(toolP); pass.draw(36, 1, 0, i); continue }
@@ -726,5 +728,5 @@ export function createScene(engine, canvas) {
     device.queue.submit([encoder.finish()])
     return true
   }
-  return { draw, toScreen, rayAt, ready, whole, shapes, toolSlots }
+  return { draw, toScreen, rayAt, ready, whole }
 }

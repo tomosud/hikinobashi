@@ -7,7 +7,7 @@ import { profile } from './film.js'
 import { describe, describeMono, notes } from './stocks.js'
 import { createScene } from './scene.js'
 import { Motion, settle, stepMS } from './motion.js'
-import { cel, celAt, face, feather, shapes } from './optics.js'
+import { celAt, celSlots, face, feather, isCel, shapes } from './optics.js'
 import { archive, connect, download, oriented, turnPrint } from './prints.js'
 import { Sheet, trays } from './bath.js'
 import { decodeHDR } from './radiance.js'
@@ -33,7 +33,7 @@ const sheet = new Sheet()    // the paper in the trays
 let dips = [], soaked = 0, traces = []
 let hung = { quarter: 0, angle: 0, goal: 0, speed: 0 }, stored = null // which way round the finished print lies
 let run = null, waiting = null, pending = [], selected = null, focusLight = true
-let progress = 0, fixing = 0, png = null, celName = ''
+let progress = 0, fixing = 0, png = null
 let dirty = true, clock = performance.now(), last = clock
 
 const state = () => ({ ...settings, ...motion.pose() })
@@ -50,8 +50,17 @@ async function sure(title, message, go, stay = 'Cancel', picture = '') {
   d.querySelector('h2').textContent = title; d.querySelector('p').textContent = message; no.textContent = stay; yes.textContent = go
   return await ask(d) === 'yes'
 }
-document.querySelectorAll('.close').forEach(b => b.onclick = () => b.parentNode.close())
-$('help').onclick = () => $('manual').showModal()
+document.querySelectorAll('.close').forEach(b => b.onclick = () => b.closest('dialog').close())
+$('help').onclick = () => { $('manual').showModal(); $('manual').scrollTop = 0; history.pushState({ help: true }, '') }
+// Out of the help again: Back above the text, Esc, a click beside it, or the
+// browser's own way back.
+$('manual').onclose = () => { if (history.state?.help) history.back() }
+const besideHelp = e => { const r = $('manual').getBoundingClientRect(); return e.target === $('manual') && (e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) }
+let downBeside = false
+$('manual').onpointerdown = e => { downBeside = besideHelp(e) }
+$('manual').onclick = e => { if (downBeside && besideHelp(e)) $('manual').close() }
+window.addEventListener('popstate', () => { if (!history.state?.help) $('manual').close(); else if (!$('manual').open) $('manual').showModal() })
+if (history.state?.help) history.replaceState(null, '')
 
 // ---- Camera -----------------------------------------------------------------
 const keys = ['x', 'y', 'z', 'yaw', 'pitch', 'distance', 'shift']
@@ -113,7 +122,8 @@ const local = e => { const r = canvas.getBoundingClientRect(); return [e.clientX
 // ---- Room light -------------------------------------------------------------
 const room = { lamp: 0, safe: 1, white: 0, time: 0, paper: 'project', tray: 0, exposure: 1, ripple: 0, head: 1, tools: true, beam: true, selected: -1 }
 function lightRoom(dt) {
-  const lit = !!run || (stage === 'bench' && focusLight)
+  // Between the button and the lamp the enlarger is dark: only the safelight.
+  const lit = !!run || (stage === 'bench' && focusLight && !waiting)
   const goal = {
     lamp: lit ? (run ? 1 : .8) : 0,
     safe: stage === 'print' ? 0 : lit ? .25 : .9,
@@ -153,11 +163,16 @@ function closeBy() {
 // ---- Handling ---------------------------------------------------------------
 let drag = null, pointer = null
 function toolAt(x, y) {
-  const order = motion.tools.map((t, i) => i).sort((a, b) => motion.tools[b].z - motion.tools[a].z)
+  // Of tools at one height, the last one lies on top.
+  const order = motion.out.sort((a, b) => motion.tools[b].z - motion.tools[a].z || b - a)
   for (const i of order) {
     const t = motion.tools[i]
     if (t.z > eyeHeight() - .1) continue
-    if (i === celAt && t.bend.some((v, k) => k < 9 && v > .001)) { if (celUnder(x, y)) return i; continue }
+    if (isCel(i)) {
+      if (t.bend.some((v, k) => k < 9 && v > .001)) { if (celUnder(x, y, i)) return i }
+      else if (edgeAt(x, y, i)) return i
+      continue
+    }
     const [px, py] = ground(x, y, t.z)
     const c = Math.cos(t.angle), s = Math.sin(t.angle), qx = px - t.x, qy = py - t.y
     const reach = view.distance / size.height * 6
@@ -165,9 +180,9 @@ function toolAt(x, y) {
   }
   return null
 }
-// What bends: the paper, or the cel. wide: how much larger than in its own
+// What bends: the paper, or a cel. wide: how much larger than in its own
 // measure, z: how high it lies.
-const bends = on => on === null ? { ...motion.paper, aspect: settings.aspect, wide: 1, z: 0 } : { ...motion.tools[on], aspect: cel.aspect, wide: cel.width * motion.tools[on].scale }
+const bends = on => on === null ? { ...motion.paper, aspect: settings.aspect, wide: 1, z: 0 } : { ...motion.tools[on], aspect: shapes[on].aspect, wide: shapes[on].width * motion.tools[on].scale }
 const spotOn = (p, u, v) => {
   const [a, b, z] = deform(u, v, p.aspect, p.bend)
   const x = (a - .5) * p.wide, y = (b - .5) / p.aspect * p.wide, c = Math.cos(p.angle), s = Math.sin(p.angle)
@@ -175,8 +190,8 @@ const spotOn = (p, u, v) => {
 }
 // Whether a bent cel is really under the pointer: where it is curled back, you
 // reach what lies below.
-function celUnder(x, y) {
-  const p = bends(celAt), m = 14, at = Array.from({ length: (m + 1) ** 2 }, (_, i) => screen(spotOn(p, i % (m + 1) / m, Math.floor(i / (m + 1)) / m)))
+function celUnder(x, y, on) {
+  const p = bends(on), m = 14, at = Array.from({ length: (m + 1) ** 2 }, (_, i) => screen(spotOn(p, i % (m + 1) / m, Math.floor(i / (m + 1)) / m)))
   const inside = (a, b, c) => { const k = [[a, b], [b, c], [c, a]].map(([q, r]) => (r.x - q.x) * (y - q.y) - (r.y - q.y) * (x - q.x)); return k.every(v => v >= 0) || k.every(v => v <= 0) }
   for (let j = 0; j < m; j++) for (let i = 0; i < m; i++) {
     const k = j * (m + 1) + i, [a, b, c, d] = [at[k], at[k + 1], at[k + m + 1], at[k + m + 2]]
@@ -185,6 +200,8 @@ function celUnder(x, y) {
   return false
 }
 const paperAt = (x, y) => edgeAt(x, y, null)
+// The cel whose edge could be pulled here, even just outside of it.
+const celNear = (x, y, i) => isCel(i) ? i : i === null ? motion.out.filter(isCel).reverse().find(k => edgeAt(x, y, k)?.anchor) ?? null : null
 // Where on the paper, or on the cel, the pointer is: an edge or corner to pull,
 // or the middle.
 function edgeAt(x, y, on) {
@@ -242,7 +259,7 @@ canvas.onpointerdown = e => {
       motion.tools[6].hover = Math.min(motion.tools[6].hover, Math.max(.05, eyeHeight() - .5))
       motion.reach(...ground(x, y, motion.tools[6].z)); hold(x, y)
     } else {
-      const i = toolAt(x, y), on = i === celAt || i === null && edgeAt(x, y, celAt)?.anchor ? celAt : null
+      const i = toolAt(x, y), on = celNear(x, y, i)
       const edge = i === null || on !== null ? edgeAt(x, y, on) : null, paper = i === null && edge
       if (on !== null && edge?.anchor) {
         selected = on; motion.grabEdge(edge.anchor, e.shiftKey, on); Object.assign(drag, { kind: 'edge', on, anchor: edge.anchor, sum: 0 })
@@ -265,7 +282,7 @@ canvas.onpointermove = e => {
   pointer = [x, y]
   if (!drag) {
     if (scene && handling()) {
-      const i = toolAt(x, y), p = i !== null && i !== celAt ? 'grab' : i === celAt || edgeAt(x, y, celAt)?.anchor ? edgeAt(x, y, celAt) ?? 'grab' : paperAt(x, y)
+      const i = toolAt(x, y), on = celNear(x, y, i), p = on !== null ? edgeAt(x, y, on) ?? 'grab' : i !== null ? 'grab' : paperAt(x, y)
       canvas.style.cursor = !p ? '' : p === 'grab' || p.sheet ? 'grab' : 'pointer'
     } else canvas.style.cursor = scene && carrying() && onSheet(x, y) ? 'grab' : ''
     return
@@ -343,7 +360,7 @@ canvas.oncontextmenu = e => e.preventDefault()
 canvas.ondblclick = e => {
   if (!handling()) return
   const i = toolAt(...local(e))
-  if (i === celAt) { if (celOwn() || motion.tools[i].lift.some(v => v > 0) || run || waiting) { motion.flatten(celAt); touched() } else $('celFile').click() }
+  if (isCel(i)) { selected = i; if (celOwn(i) || motion.tools[i].lift.some(v => v > 0) || run || waiting) { motion.flatten(i); touched() } else pickFor(i) }
   if (i !== null) return
   if (paperAt(...local(e))) { motion.flatten(); touched() }
 }
@@ -376,15 +393,25 @@ function openMenu(x, y, i) {
   const menu = $('menu'), t = i === null ? null : motion.tools[i], shape = shapes[i], masks = t && shape.id !== 'hand' && !shape.film
   menuFor = i
   $('menuTitle').textContent = t ? shape.label : 'On the bench'
-  $('menuMask').hidden = !masks; $('menuCel').hidden = i !== celAt
-  if (i === celAt) { $('celName').textContent = celName || 'It is clear. Choose any picture, or drop one on it'; $('celOff').hidden = !celName; $('celLogo').hidden = celName === logoName; $('celPick').disabled = $('celLogo').disabled = $('celOff').disabled = !!run || !!waiting }
+  $('menuMask').hidden = !masks; $('menuCel').hidden = !isCel(i)
+  const fixed = !!run || !!waiting
+  if (isCel(i)) {
+    const { name } = cels[shapes[i].cel]
+    $('celName').textContent = name || 'It is clear. Choose any picture, or drop one on it'; $('celOff').hidden = !name; $('celLogo').hidden = name === logoName; $('celTurn').disabled = !name
+    $('celTurnNote').textContent = isSlide('film') && settings.color ? 'For paper from slides, leave it off' : 'The print shows its own colors'; showTurn(i)
+    $('celPick').disabled = $('celLogo').disabled = $('celOff').disabled = fixed
+  }
+  $('another').hidden = !t || shape.id === 'hand'
+  $('another').disabled = fixed || !t || motion.roomFor(i) < 0
+  $('another').textContent = t && motion.roomFor(i) < 0 ? 'No room for another' : 'Add another'
+  $('putBack').textContent = t && motion.extra(i) ? 'Take it away' : 'Put it back'; $('putBack').disabled = !!t && motion.extra(i) && fixed
   if (masks) {
     const [name, text] = swaps[shape.id] ?? ['Negative', 'Light passes only through its shape']
     $('negative').textContent = name; $('negativeNote').textContent = text; showMenu()
   }
   $('menuKeys').innerHTML = rowsOf(t
-    ? [['Drag', 'Move it'], ['Wheel', 'Size'], ['Shift + wheel', 'Height'], ['Alt + wheel', 'Turn it'], ...i === celAt ? [['Pull an edge', 'Curl it'], ['Double-click', 'Lay it flat']] : []]
-    : [['Right button', 'Hold it to shade with your hand'], ['Right-click a tool', 'Its negative and a soft edge'], ['Drag', 'Move a tool or the paper'], ['Pull an edge', 'Curl the paper'], ['Double-click', 'Lay it flat'], ['Wheel', 'Come closer']])
+    ? [['Drag', 'Move it'], ['Wheel', 'Size'], ['Shift + wheel', 'Height'], ['Alt + wheel', 'Turn it'], ...isCel(i) ? [['Pull an edge', 'Curl it'], ['Double-click', 'Lay it flat']] : []]
+    : [['Right button', 'Hold it to shade with your hand'], ['Right-click a tool', 'Its negative, a soft edge, or another like it'], ['Drag', 'Move a tool or the paper'], ['Pull an edge', 'Curl the paper'], ['Double-click', 'Lay it flat'], ['Wheel', 'Come closer']])
   $('putBack').hidden = !t
   menu.hidden = false
   menu.style.transform = `translate(${limit(x + 12, 6, Math.max(6, size.width - menu.offsetWidth - 6))}px,${limit(y - 14, 6, Math.max(6, size.height - menu.offsetHeight - 6))}px)`
@@ -394,10 +421,28 @@ function showMenu() {
   $('negative').setAttribute('aria-pressed', !!g.neg); $('soft').value = g.soft * 100
   $('softSize').textContent = g.soft ? (2 * 250 * feather(shapes[menuFor].kind, g.soft, g.scale)).toFixed(1) + ' mm' : 'Sharp'
 }
+const showTurn = i => $('celTurn').setAttribute('aria-pressed', !!motion.tools[i].goal.neg)
 function closeMenu() { const open = !$('menu').hidden; $('menu').hidden = true; return open }
 $('negative').onclick = () => { motion.invert(menuFor, !motion.tools[menuFor].goal.neg); showMenu(); touched() }
 $('soft').oninput = e => { motion.soften(menuFor, e.target.value / 100); showMenu(); touched() }
-$('putBack').onclick = () => { motion.putBack(menuFor); closeMenu(); selected = null; refresh(); touched() }
+$('putBack').onclick = async () => {
+  const i = menuFor
+  closeMenu()
+  if (!motion.extra(i)) motion.putBack(i)
+  else if (!isCel(i)) motion.remove(i)
+  else if (await mayLose(i, 'Take this cel away?', 'Take it away')) await removeCel(i)
+  else return
+  selected = null; refresh(); touched()
+}
+// Another one like tool i. A cel brings its picture along.
+function addTo(i) {
+  if (run || waiting || i === null) return
+  const to = motion.add(i)
+  if (to < 0) return
+  if (isCel(to)) { cels[shapes[to].cel] = { ...cels[shapes[i].cel] }; engine.copyCel(i, to); keepCel(to) }
+  selected = to; refresh(); touched()
+}
+$('another').onclick = () => { const i = menuFor; closeMenu(); addTo(i) }
 $('menu').oncontextmenu = e => e.preventDefault()
 $('more').onclick = () => { if (closeMenu()) return; const r = $('more').getBoundingClientRect(), o = canvas.getBoundingClientRect(); openMenu(r.right - o.left, r.top - o.top, selected) }
 
@@ -458,13 +503,13 @@ function refresh() {
   $('speed').hidden = stage !== 'wet'
   $('time').disabled = $('delay').disabled = lamp
   if (!run) $('time').value = (remaining || timer).toFixed(2)
-  $('focusLight').setAttribute('aria-pressed', focusLight)
+  $('focusLight').setAttribute('aria-pressed', focusLight && !waiting); $('focusLight').disabled = !!waiting
   if (!busy) about()
   document.body.classList.toggle('lit', !!run)
-  $('hint').textContent = busy ? '' : onBench ? waiting ? 'The lamp comes on in a moment. Take hold of a tool or the paper' : run ? 'Exposing. Turn any dial, shade with a tool, or hold the right button for your hand'
-    : selected === celAt ? celOwn() ? 'Pull an edge or corner to curl the cel. Right-click for its picture' : 'Double-click the cel to choose a picture for it, or drop one on it. Pull an edge to curl it'
-    : shapes[selected]?.film ? 'It passes only its own color. The wheel makes it larger, up to the whole sheet'
-    : selected !== null && selected !== 6 ? `Right-click the ${shapes[selected].label.toLowerCase()} for its negative and a soft edge`
+  $('hint').textContent = busy ? '' : onBench ? waiting ? 'The enlarger is dark until the lamp comes on. Take hold of a tool or the paper' : run ? 'Exposing. Turn any dial, shade with a tool, or hold the right button for your hand'
+    : isCel(selected) ? celOwn(selected) ? 'Pull an edge or corner to curl the cel. Right-click for its picture, its negative or another cel' : 'Double-click the cel to choose a picture for it, or drop one on it. Pull an edge to curl it'
+    : shapes[selected]?.film ? 'It passes only its own color. The wheel makes it larger, up to the whole sheet. Right-click for another one'
+    : selected !== null && selected !== 6 ? `Right-click the ${shapes[selected].label.toLowerCase()} for its negative, a soft edge or another one`
     : total ? 'The image is latent. Expose again, also through another negative, or develop' : focusLight ? 'Focus light. The paper is safe until you expose' : 'Safelight'
     : stage === 'wet' ? $('hint').textContent : stage === 'fixed' ? 'Red light hides the colors. Turn on the lights' : 'Kept in Prints'
   $('info').textContent = total ? `Exposed ${total.toFixed(2)} s` : engine ? `${engine.width} × ${engine.height}` : ''
@@ -613,6 +658,8 @@ window.addEventListener('keydown', e => {
   const digit = { Digit1: 'bench', Digit2: 'work', Digit3: 'top', Digit4: 'grain' }[e.code]
   if (e.key === 'Escape' && closeMenu()) { e.preventDefault(); return }
   if (digit) look(digit)
+  else if (e.code === 'KeyN' && handling() && isCel(selected)) turnCel(selected, !motion.tools[selected].goal.neg)
+  else if (e.code === 'KeyD' && handling() && !e.repeat) { closeMenu(); addTo(selected) }
   else if (e.code === 'KeyN' && handling() && selected !== null && selected !== 6 && !shapes[selected].film) { motion.invert(selected, !motion.tools[selected].goal.neg); if (!$('menu').hidden) showMenu(); touched() }
   else if ((e.key === 'ContextMenu' || e.key === 'F10' && e.shiftKey) && handling()) { if (!closeMenu()) { const t = motion.tools[selected ?? 0], a = selected === null ? { x: size.width / 2, y: size.height / 2 } : screen([t.x, t.y, t.z]); openMenu(a.x, a.y, selected) } }
   else if (e.code === 'KeyF') look(stage === 'bench' ? viewName : stage === 'print' ? 'print' : stage === 'fixed' ? 'stop' : 'tray')
@@ -721,8 +768,9 @@ async function paste(file) {
     if (document.querySelector('dialog[open]')) return
     if (!seen && !/\.hdr$/i.test(file.name)) { notice('That did not work', `${file.name} could not be opened. ${wrong}`); return }
     const size = seen ? ` · ${look.naturalWidth} × ${look.naturalHeight}` : ''
-    if (selected === celAt && seen) {
-      if (await sure('Put this on the cel?', `${file.name}${size}. ${celName ? `It takes the place of ${celName}.` : 'The cel is clear now.'}`, 'Put it on the cel', 'Cancel', url)) await setCel(file)
+    if (isCel(selected) && seen) {
+      const slot = selected, { name: celName } = cels[shapes[slot].cel]
+      if (await sure('Put this on the cel?', `${file.name}${size}. ${celName ? `It takes the place of ${celName}.` : 'The cel is clear now.'}`, 'Put it on the cel', 'Cancel', url)) await setCel(slot, file)
       return
     }
     const then = stage === 'print' ? 'A new sheet is laid out for it.' : total ? 'The sheet stays, with the light it has seen.' : `It takes the place of ${photo?.name ?? 'the last one'}.`
@@ -741,7 +789,8 @@ window.addEventListener('paste', e => {
 window.ondrop = e => {
   e.preventDefault()
   const files = [...e.dataTransfer.files]
-  if (files.length && scene && handling() && e.target === canvas && toolAt(...local(e)) === celAt) setCel(files[0]); else put(files)
+  const on = files.length && scene && handling() && e.target === canvas ? toolAt(...local(e)) : null
+  if (isCel(on)) setCel(on, files[0]); else put(files)
 }
 // Slides print on reversal paper, negatives on the others. Changing one side
 // brings back the last matching choice on the other.
@@ -783,22 +832,45 @@ async function celPicture(file) {
   if (k >= 1) return full
   try { return await createImageBitmap(full, { ...plain, resizeWidth: Math.round(full.width * k), resizeHeight: Math.round(full.height * k), resizeQuality: 'high' }) } finally { full.close() }
 }
-// logoName: the sample. null: a clear cel.
-const logoName = 'Sample picture', celOwn = () => !!celName && celName !== logoName
-async function setCel(file) {
+// Each cel in use, by its number: the name of its picture, '' when it is clear,
+// and the file unless it is the sample.
+const logoName = 'Sample picture', cels = celSlots.map(() => ({ name: '', file: null }))
+const celOwn = i => !!cels[shapes[i].cel].file
+const keepCel = i => {
+  const { name, file } = cels[shapes[i].cel]
+  return rememberCel(shapes[i].cel, motion.tools[i].away ? null : { ...file ? { file, name } : { clear: !name }, negative: !!motion.tools[i].goal.neg }).catch(error => console.warn('The cel is not kept for next time.', error))
+}
+// Whether the picture on cel i may go. Another cel may still carry it.
+const mayLose = async (i, title, go) => !celOwn(i) || cels.some((c, n) => n !== shapes[i].cel && c.file === cels[shapes[i].cel].file)
+  || sure(title, `${cels[shapes[i].cel].name} is no longer kept here. Your own file stays where it is.`, go, 'Keep it')
+function turnCel(i, on) {
+  if (!cels[shapes[i].cel].name) return
+  engine.turnCel(i); motion.invert(i, on); showTurn(i); touched(); keepCel(i)
+}
+$('celTurn').onclick = () => turnCel(menuFor, !motion.tools[menuFor].goal.neg)
+// file: a picture, logoName, or null for a clear cel.
+async function setCel(i, file) {
   if (busy || run || waiting) return
   const ok = await prepare(file ? 'Laying the picture on the cel' : 'Clearing the cel', async () => {
     const image = file === logoName ? await logo() : file && await celPicture(file).catch(error => { console.error(error); throw Error(`${file.name} could not be opened. Choose a JPEG, PNG, WebP or AVIF image.`) })
-    try { await engine.setCel(image) } finally { image?.close() }
+    try { await engine.setCel(i, image) } finally { image?.close() }
   })
   if (!ok) return
-  celName = file === logoName ? file : file?.name ?? ''; refresh(); touched()
-  rememberCel(file === logoName ? null : file ? { file, name: file.name } : { clear: true }).catch(error => console.warn('The cel is not kept for next time.', error))
+  cels[shapes[i].cel] = file === logoName ? { name: logoName, file: null } : { name: file?.name ?? '', file: file ?? null }
+  if (!file) motion.invert(i, false)
+  else if (motion.tools[i].goal.neg) engine.turnCel(i)
+  refresh(); touched(); keepCel(i)
 }
-$('celPick').onclick = () => { closeMenu(); $('celFile').click() }
-$('celFile').onchange = e => { const [file] = e.target.files; e.target.value = ''; if (file) setCel(file) }
-$('celLogo').onclick = async () => { closeMenu(); if (!celOwn() || await sure('Put the sample on the cel?', `${celName} is no longer kept here. Your own file stays where it is.`, 'Put on the sample', 'Keep it')) setCel(logoName) }
-$('celOff').onclick = async () => { closeMenu(); if (!celOwn() || await sure('Take the picture off the cel?', `${celName} is no longer kept here. Your own file stays where it is.`, 'Take it off', 'Keep it')) setCel(null) }
+async function removeCel(i) {
+  motion.remove(i); cels[shapes[i].cel] = { name: '', file: null }
+  keepCel(i); await engine.setCel(i, null)
+}
+let pickedFor = celAt
+const pickFor = i => { pickedFor = i; $('celFile').click() }
+$('celPick').onclick = () => { closeMenu(); pickFor(menuFor) }
+$('celFile').onchange = e => { const [file] = e.target.files; e.target.value = ''; if (file) setCel(pickedFor, file) }
+$('celLogo').onclick = async () => { const i = menuFor; closeMenu(); if (await mayLose(i, 'Put the sample on the cel?', 'Put on the sample')) setCel(i, logoName) }
+$('celOff').onclick = async () => { const i = menuFor; closeMenu(); if (await mayLose(i, 'Take the picture off the cel?', 'Take it off')) setCel(i, null) }
 
 // ---- Frame loop ----------------------------------------------------------------
 let effort = 4, inFlight = 0, spare = 13 // ms of GPU time per picture
@@ -1004,10 +1076,18 @@ async function main() {
   await engine.ready
   const kept = await former
   if (!await resume(kept)) await load(lake)
-  if (!kept.cel?.clear) try {
-    const own = kept.cel?.file, image = own ? await celPicture(own) : await logo()
-    await engine.setCel(image); image.close(); celName = own ? kept.cel.name : logoName; refresh(); touched()
-  } catch (error) { console.warn('The picture on the cel could not be put back.', error) }
+  for (const i of celSlots) {
+    const was = kept.cels[shapes[i].cel]
+    if (i !== celAt && !was) continue
+    try {
+      if (motion.tools[i].away) motion.bring(i)
+      if (was?.clear) continue
+      const own = was?.file, image = own ? await celPicture(own) : await logo()
+      await engine.setCel(i, image); image.close(); cels[shapes[i].cel] = own ? { name: was.name, file: own } : { name: logoName, file: null }
+      if (was?.negative) { engine.turnCel(i); motion.tools[i].neg = 1; motion.invert(i, true) }
+      refresh(); touched()
+    } catch (error) { console.warn('The picture on the cel could not be put back.', error) }
+  }
   await s.ready
 }
 requestAnimationFrame(frame)

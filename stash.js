@@ -22,9 +22,10 @@ export const remember = (setup, film) => change('readwrite', store => {
   store.put(setup, 'setup')
   if (film) store.put(film, 'film'); else if (film === null) store.delete('film')
 })
-// The picture on the cel, as the file it came from. null: none any more.
-export const rememberCel = picture => change('readwrite', store => { if (picture) store.put(picture, 'cel'); else store.delete('cel') })
+// The picture on each cel, as the file it came from. null: that cel is not out.
+const celKeys = ['cel', 'cel2', 'cel3']
+export const rememberCel = (n, picture) => change('readwrite', store => { if (picture) store.put(picture, celKeys[n]); else store.delete(celKeys[n]) })
 export async function recall() {
-  const [setup, film, cel] = await change('readonly', store => ['setup', 'film', 'cel'].map(key => store.get(key)))
-  return { setup: setup.result, film: film.result, cel: cel.result }
+  const [setup, film, ...cels] = await change('readonly', store => ['setup', 'film', ...celKeys].map(key => store.get(key)))
+  return { setup: setup.result, film: film.result, cels: cels.map(c => c.result) }
 }

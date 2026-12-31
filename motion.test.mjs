@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Motion } from './motion.js'
-import { celAt, shapes } from './optics.js'
+import { celAt, celSlots, firstSpare, shapes, spares } from './optics.js'
 const run = (m, seconds) => { for (let i = 0; i < seconds * 240; i++) m.step() }
 
 test('the bench comes to rest and then costs nothing', () => {
@@ -118,5 +118,43 @@ test('put back, the cel is flat again, and only it can curl', () => {
   m.grabTool(celAt, t.x, t.y); m.point(0, 0); run(m, 1); m.release()
   m.putBack(celAt); run(m, 5)
   assert.ok(Math.hypot(t.x - x, t.y - y) < 1e-3 && t.bend.slice(0, 9).every(v => v === 0))
-  m.tools.forEach((q, i) => assert.equal(!!q.bend, i === celAt))
+  m.tools.forEach((q, i) => assert.equal(!!q.bend, celSlots.includes(i)))
+})
+test('only one of each tool is out until more are asked for', () => {
+  const m = new Motion(shapes)
+  assert.deepEqual(m.out, [...Array(celAt + 1).keys()])
+  assert.ok(m.pose().tools.every((t, i) => !!t === i <= celAt))
+})
+test('three of the same tool and more keep apart in size, height and negative', () => {
+  const m = new Motion(shapes)
+  m.setHeight(2, .4); m.resize(2, 1.5); m.invert(2, true); run(m, 2)
+  const a = m.add(2), b = m.add(a), c = m.add(2)
+  assert.deepEqual([a, b, c], [firstSpare, firstSpare + 1, firstSpare + 2])
+  for (const i of [a, b, c]) { assert.equal(shapes[i].id, 'disc'); assert.equal(shapes[i].reach, shapes[2].reach) }
+  run(m, 2)
+  const p = m.pose().tools
+  assert.ok(Math.abs(p[a].scale - 1.5) < 1e-3 && Math.abs(p[a].z - p[2].z) < 1e-3 && p[a].neg === 1)
+  assert.ok(Math.hypot(p[a].x - p[2].x, p[a].y - p[2].y) > .05, 'it lies beside the first one')
+  m.invert(b, false); m.setHeight(b, .2); run(m, 2)
+  assert.ok(m.pose().tools[b].neg === 0 && m.pose().tools[a].neg === 1 && Math.abs(m.pose().tools[2].z - p[2].z) < 1e-3)
+})
+test('there is room for so many and no more, and what is taken away makes room', () => {
+  const m = new Motion(shapes)
+  const added = Array.from({ length: spares }, (_, i) => m.add(i % 6))
+  assert.ok(added.every(i => i >= firstSpare) && new Set(added).size === spares)
+  assert.equal(m.add(0), -1)
+  assert.equal(m.add(celAt), celAt + 1); assert.equal(m.add(celAt + 1), celAt + 2); assert.equal(m.add(celAt), -1)
+  m.remove(added[3])
+  assert.equal(m.pose().tools[added[3]], null)
+  assert.equal(m.add(7), added[3]); assert.equal(shapes[added[3]].id, 'gradient')
+  m.remove(0); assert.ok(m.out.includes(0), 'the first of each stays')
+  assert.equal(m.add(6), -1, 'there is one hand')
+})
+test('another cel starts with the curl of the first, then each curls by itself', () => {
+  const m = new Motion(shapes)
+  m.grabEdge([1, 1], false, celAt); m.pull(.6); m.release(); run(m, 3)
+  const i = m.add(celAt)
+  assert.ok(Math.abs(m.tools[i].bend[3] - .6) < 1e-3)
+  m.flatten(celAt); run(m, 3)
+  assert.ok(m.tools[celAt].bend[3] === 0 && Math.abs(m.tools[i].bend[3] - .6) < 1e-3)
 })

@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { grains, granularity, headTransmission, lensColour, neutralPack, prepareFilm, preparePaper } from './film.js'
-import { cloudSigma, cloudStrength, dropletArea, dyeBands, grainFloats, grainOf, layerAbsorption, levels, newTrace, packGrain, paper, printNoise, silverArea, trace, usualGrain } from './grain.js'
+import { cloudSigma, cloudStrength, dropletArea, dyeBands, dyeCube, grainFloats, grainOf, layerAbsorption, levels, newTrace, packGrain, paper, printNoise, silverArea, trace, usualGrain } from './grain.js'
 import { filmSpot } from './engine.js'
 import { flatSheet } from './geometry.js'
 import { describe, notes } from './stocks.js'
@@ -54,6 +54,17 @@ test('particles of the paper add up to its density', () => {
   for (let i = 0; i < n; i++) { const s = r * (.7 + .6 * random()), x = (random() - .5) * 4 * r, y = (random() - .5) * 4 * r, t = 1 - (x * x + y * y) / s / s; hit += 1 - Math.exp(-paper.dye * Math.sqrt(Math.max(0, t))) }
   assert.ok(Math.abs(hit / n * 16 * r * r / dropletArea - 1) < .02)
   assert.ok(silverArea > .25 && silverArea < .35)
+})
+test('white paper holds no dye, only its own colour', async () => {
+  for (const key of ['kodak_portra_endura', 'kodak_supra_endura', 'kodak_ektacolor_edge', 'kodak_endura_premier', 'fujifilm_crystal_archive_typeii', 'kodak_radiance_iii']) {
+    const p = preparePaper(await profile(key)), white = p.view(p.develop(Array(3).fill(p.reversal ? 9 : -9)))
+    const none = dyeCube(p, true)[0]
+    // What the magnifier takes for no dye is the paper after no light.
+    white.forEach((v, k) => assert.ok(Math.abs(Math.exp(-none[k]) - v) < 1e-3, `${key} ${k}`))
+  }
+  // A print from before the cube was kept has a white of its own as well.
+  const { cube, ...old } = usualGrain(), packed = packGrain(old)
+  assert.ok(packed.at(-2) > 1 && packed[grainFloats - 4 * 216] > .05)
 })
 test('dense grain prints light from a negative and dark from a slide', async () => {
   for (const [a, b, sign] of [['kodak_portra_400', 'kodak_portra_endura', -1], ['fujifilm_provia_100f', 'kodak_radiance_iii', 1]]) {

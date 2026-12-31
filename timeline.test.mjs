@@ -57,6 +57,10 @@ test('a pause, a jump or a change of the lens is never joined over', () => {
   assert.equal(joined([still, [pose(.1), pose(.1), 1]]).length, 2)
   assert.equal(joined([still, still]).length, 1)
 })
+test('tools which are not out stay so through the timeline', () => {
+  const at = x => ({ ...pose(0), tools: [{ x, y: 0, z: .2, scale: 1, angle: 0 }, null] }), m = between(at(0), at(.2), .5)
+  assert.ok(Math.abs(m.tools[0].x - .1) < 1e-6 && m.tools[1] === null)
+})
 test('a cel which curls while the lamp is on keeps every part of its way', () => {
   const flat = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], curl = v => ({ ...s, tools: [{ ...tool, bend: flat.map((k, i) => i === 3 ? v : k) }] })
   const mid = between(curl(0), curl(.8), .25)

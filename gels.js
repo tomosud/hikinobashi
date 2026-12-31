@@ -97,13 +97,84 @@ const layCode = /* wgsl */`
   if (all(p >= vec2i(0)) && all(p < vec2i(textureDimensions(source)))) { c = textureLoad(source,p,0); }
   textureStore(dest,id.xy,vec4f(c.rgb*c.a,c.a));
 }`
-export function blankCel(kit) { return kit.texture(1, 1, { label: 'Clear cel' }) }
+// The negative of a picture, for prints in its own colours. What the paper makes
+// of a density over clear film is much the same for all the colour papers here.
+// This undoes it: 'dense' gives the density for a colour which the print shows
+// as dark as 'dark', both log10. 'mask' keeps the bands apart, as the orange mask
+// of a colour negative does, since each dye of the paper also takes some light
+// of the other two. Both were fitted to six papers. Black is clear film.
+export const dark = [0, .05, .15, .3, .5, .8, 1.2, 1.7, 2.4], dense = [1.6, 1.3, 1.2, 1.02, .93, .815, .68, .5, 0]
+export const mask = [[1.028, -.063, .035], [-.156, 1.417, -.261], [-.023, -.295, 1.318]]
+const thickest = 2.6
+export function turned(rgb) {
+  const d = fromSeen.map(r => -Math.log10(Math.max(10 ** -dark.at(-1), r.reduce((t, v, k) => t + v * rgb[k], 0))))
+  return mask.map(r => {
+    const x = r.reduce((t, v, k) => t + v * d[k], 0); let i = 1
+    while (i < dark.length - 1 && x > dark[i]) i++
+    return 10 ** -Math.min(thickest, Math.max(0, dense[i - 1] + (dense[i] - dense[i - 1]) * (x - dark[i - 1]) / (dark[i] - dark[i - 1])))
+  })
+}
+const list = a => `array<f32,${a.length}>(${a.map(n).join(',')})`
+const turnCode = gelWGSL + /* wgsl */`
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var dest: texture_storage_2d<rgba16float,write>;
+const DARK = ${list(dark)}; const DENSE = ${list(dense)}; const MASK = ${matrix(mask)};
+fn density(x: f32) -> f32 {
+  var i = 1; while (i < ${dark.length - 1} && x > DARK[i]) { i++; }
+  return clamp(DENSE[i-1]+(DENSE[i]-DENSE[i-1])*(x-DARK[i-1])/(DARK[i]-DARK[i-1]),0.0,${thickest});
+}
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= textureDimensions(dest))) { return; }
+  let c = textureLoad(source,id.xy,0); var w = vec3f(0);
+  if (c.a > 0.0) {
+    let x = MASK*(log(max(FROM_SEEN*(c.rgb/c.a),vec3f(pow(10.0,-${n(dark.at(-1))}))))/-2.302585);
+    w = TO_SEEN*pow(vec3f(10),-vec3f(density(x.x),density(x.y),density(x.z)));
+  }
+  textureStore(dest,id.xy,vec4f(w*c.a,c.a));
+}`
+// Every cel has a texture of its own: the picture, and behind it the negative
+// once that is asked for.
+const sheet = (kit, width, height, layers, label) => kit.device.createTexture({ label, size: [width, height, layers], format: 'rgba16float', mipLevelCount: 1 + Math.floor(Math.log2(Math.max(width, height))),
+  usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST })
+export const turnable = cel => cel.depthOrArrayLayers < 2
+export function turnPicture(kit, cel) {
+  const { width, height } = cel, out = sheet(kit, width, height, 2, 'Picture and negative on the cel'), encoder = kit.device.createCommandEncoder()
+  for (let i = 0; i < cel.mipLevelCount; i++) encoder.copyTextureToTexture({ texture: cel, mipLevel: i }, { texture: out, mipLevel: i }, [Math.max(1, width >> i), Math.max(1, height >> i), 1])
+  kit.compute(encoder, 'Make a negative of the cel', turnCode, [kit.level(cel, 0), kit.level(out, 0, 1)], width, height)
+  kit.buildMips(encoder, out, 1)
+  kit.device.queue.submit([encoder.finish()])
+  return out
+}
+
+// A shader cannot choose among textures by number, so it asks for each in turn.
+// Every place where one is read makes the shader slower to compile.
+export const celMany = 3
+const each = f => [...Array(celMany).keys()].map(f).join('\n  ')
+// turned: 0 for the picture, 1 for its negative, and between them while it changes.
+const look = read => /* wgsl */`{
+  var s = vec4f(0);
+  for (var k=0; k<2; k++) {
+    let share = select(1.0-turned,turned,k == 1); if (share <= 0.0) { continue; }
+    ${each(i => `if (id == ${i}) { s += share*${read('celPicture' + i)}; }`)}
+  }
+  return s;
+}`
+export const celWGSL = first => /* wgsl */`
+${each(i => `@group(0) @binding(${first + i}) var celPicture${i}: texture_2d_array<f32>;`)}
+fn celSize(id: i32) -> vec2f {
+  var s = vec2u(1); ${each(i => `if (id == ${i}) { s = textureDimensions(celPicture${i}); }`)}
+  return vec2f(s);
+}
+fn celTexel(id: i32, smp: sampler, uv: vec2f, lod: f32, turned: f32) -> vec4f ${look(t => `textureSampleLevel(${t},smp,uv,k,lod)`)}
+fn celFine(id: i32, smp: sampler, uv: vec2f, dx: vec2f, dy: vec2f, turned: f32) -> vec4f ${look(t => `textureSampleGrad(${t},smp,uv,k,dx,dy)`)}
+`
+export const blankCel = kit => sheet(kit, 1, 1, 1, 'Clear cel')
 export function layPicture(kit, image) {
   const { width, height } = image, { device } = kit
   const source = device.createTexture({ size: [width, height], format: 'rgba8unorm-srgb', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT })
   device.queue.copyExternalImageToTexture({ source: image }, { texture: source, premultipliedAlpha: false }, [width, height])
   const all = around(width, height), from = kit.uniform([all.side, all.top, 0, 0])
-  const cel = kit.texture(all.width, all.height, { label: 'Picture on the cel', mips: 1 + Math.floor(Math.log2(Math.max(all.width, all.height))) })
+  const cel = sheet(kit, all.width, all.height, 1, 'Picture on the cel')
   const encoder = device.createCommandEncoder()
   kit.compute(encoder, 'Lay a picture on the cel', layCode, [source, kit.level(cel, 0), from], all.width, all.height)
   kit.buildMips(encoder, cel)

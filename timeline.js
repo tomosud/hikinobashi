@@ -8,7 +8,7 @@ export function between(a, b, t) {
   s.bend = a.bend.map((v, i) => i > 8 ? b.bend[i] : mix(v, b.bend[i], t))
   s.tools = a.tools.map((p, i) => {
     const q = b.tools[i]
-    if (p === q) return p
+    if (p === q || !p || !q) return q
     const r = {}
     for (const key of ['x', 'y', 'z', 'scale', 'angle']) r[key] = mix(p[key], q[key], t)
     if (p.bend) r.bend = p.bend.map((v, k) => k > 8 ? q.bend[k] : mix(v, q.bend[k], t))
@@ -30,6 +30,7 @@ function apart(a, b) {
   a.bend.forEach((v, i) => { d += i > 8 ? (v === b.bend[i] ? 0 : Infinity) : Math.abs(v - b.bend[i]) * .9 })
   a.tools.forEach((p, i) => {
     const q = b.tools[i]
+    if (!p || !q) { d += p === q ? 0 : Infinity; return }
     if (p.bend && p.bend !== q.bend) p.bend.forEach((v, k) => { d += k > 8 ? (v === q.bend[k] ? 0 : Infinity) : Math.abs(v - q.bend[k]) * 2 * p.scale })
     // Shadows of a tool near the lens move several times as far.
     if (p !== q) d += 4 * (Math.hypot(q.x - p.x, q.y - p.y) + Math.abs(q.z - p.z) + (Math.abs(q.angle - p.angle) * p.scale + Math.abs(q.scale - p.scale) + Math.abs((q.spread ?? 0) - (p.spread ?? 0)) + Math.abs((q.neg ?? 0) - (p.neg ?? 0)) + Math.abs((q.soft ?? 0) - (p.soft ?? 0)) * .1))

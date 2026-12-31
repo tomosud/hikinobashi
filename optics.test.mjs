@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { cel, enlarger, extent, face, feather, inBeam, outline, shapeCel, shapes } from './optics.js'
+import { celAt, celSlots, enlarger, extent, face, feather, inBeam, outline, shapeCel, shapes } from './optics.js'
 import { boundsOf, firstKind, part, plantDistance, plants, span } from './plants.js'
 
 test('the hole of a burning card grows as fast as its scale, with a border around it', () => {
@@ -66,9 +66,12 @@ test('a negative is the card around the shape, and blocks all light around it', 
 test('the cel takes the proportions of its picture, its longer side half the paper', () => {
   for (const aspect of [1.5, 1, .5, 3]) {
     shapeCel(aspect)
-    const [x0, y0, x1, y1] = cel.bounds
+    const cel = shapes[celAt], [x0, y0, x1, y1] = cel.bounds
     assert.ok(Math.abs((x1 - x0) / (y1 - y0) - aspect) < 1e-9)
     assert.ok(Math.abs(Math.max(x1 - x0, y1 - y0) - .5) < 1e-9 && Math.abs(cel.width - (x1 - x0)) < 1e-9)
   }
   shapeCel()
+  shapeCel(.5, celSlots[2])
+  assert.ok(shapes[celSlots[2]].aspect === .5 && shapes[celAt].aspect === 1.5, 'each has its own')
+  shapeCel(1.5, celSlots[2])
 })

@@ -167,8 +167,9 @@ export const cloudMix = [[.3, .35], [1.12, .937]]
 // absorption in the main band of the dye, base e.
 export const cubeSide = 6, cubeMost = 12
 const node = i => cubeMost * (i / (cubeSide - 1)) ** 2
-const cube = f => Array.from({ length: cubeSide ** 3 }, (_, i) => f([Math.floor(i / cubeSide ** 2), Math.floor(i / cubeSide) % cubeSide, i % cubeSide].map(node)).map(v => Number(v.toFixed(3))))
-const plainCube = dyes => cube(a => L.map(k => a.reduce((t, v, c) => t + v * dyes[c][k], 0)))
+const cube = f => Array.from({ length: cubeSide ** 3 }, (_, i) => f([Math.floor(i / cubeSide ** 2), Math.floor(i / cubeSide) % cubeSide, i % cubeSide].map(node)).map(v => Number(v.toFixed(4))))
+// For prints made before the cube was kept: about the white their papers had.
+const plainCube = dyes => cube(a => L.map(k => a.reduce((t, v, c) => t + v * dyes[c][k], [.06, .06, .046][k])))
 export function dyeCube(sheet, color) {
   if (!color) return undefined
   const see = d => sheet.view(d), main = L.map(c => -Math.log(see(L.map(k => k === c ? .85 : .75))[c] / see(L.map(k => k === c ? .65 : .75))[c]) / .2)
@@ -305,8 +306,9 @@ fn dyeLayer(q: Place, c: u32, p: f32, foot: f32, blur: f32, off: f32, seed: u32)
   for (var j=first.y; j<first.y+4; j++) { for (var i=first.x; i<first.x+4; i++) {
     let r = speck(cell.index+vec2i(i,j),seed+c);
     // Some crystals develop only in part. It also keeps clouds whole where the
-    // density changes across them.
-    let part = saturate((p-r.z)*12.0+.5);
+    // density changes across them. Fewer do near white and near black: white
+    // paper has no dye, so not a single cloud.
+    let part = saturate((p-r.z)/max(1e-7,min(.08333,2.0*min(p,1.0-p)))+.5);
     if (part > 0.0) {
       let z = (r.w-.5)*blur*scale; let o = off*scale; let w = CLOUD2/(CLOUD2+z*z+o*o);
       // Crystals are not all alike, and neither are their clouds.
@@ -344,7 +346,7 @@ fn silverLayer(q: Place, l: f32, foot: f32, seed: u32) -> f32 {
     for (var k=0; k<24; k++) {
       // As many as poisson(mean,u). Where the density changes the last one gets
       // smaller until it is gone, so none is cut through.
-      let grown = saturate((u-sum)*12.0+.5); if (grown <= 0.0) { break; } p *= mean/f32(k+1); sum += p;
+      let grown = saturate((u-sum)/max(1e-7,min(.08333,2.0*min(sum,1.0-sum)))+.5); if (grown <= 0.0) { break; } p *= mean/f32(k+1); sum += p;
       let r = speck(c,seed+50u+u32(k)*8u); let d = (vec2f(f32(i),f32(j))+r.xy-grid.part)*.6;
       let far = length(d); if (far > .56) { continue; }
       let a = atan2(d.y,d.x); let turn = fract(r.w*vec2f(1.0,257.0))*6.2831853;
@@ -383,8 +385,11 @@ fn magnified(print: vec3f, uv: vec2f, q: Place, foot: f32) -> vec3f {
   let at = vec2f(q.whole)+q.part; let seed = (u32(grainAt(1u).w)+1024u)*4096u; let pitch = info.z;
   var d = -log(clamp(print,vec3f(.0005),vec3f(1)))/2.302585; var film = vec3f(0); var change = vec3f(0);
   for (var n=0u; n<u32(info.y); n++) { film += filmGrain(uv,n,foot); }
+  // The colour of the paper itself is no dye. Counted from there, the grain of
+  // the film fades out toward white, where the paper has nothing to show it with.
+  let bare = select(vec3f(${(silverBase - Math.log10(.985)).toFixed(5)}),tint(vec3f(0))/2.3025851,info.w > .5);
   for (var c=0u; c<3u; c++) {
-    let t = clamp(d[c]/${levelStep},0.0,${levels - 1}.0-.001); let i = 4u+c*${levels}u+u32(t);
+    let t = clamp(select(d[c],max(0.0,d[c]-bare[c])/(${levelStep}-bare[c])*${levelStep},d[c] < ${levelStep})/${levelStep},0.0,${levels - 1}.0-.001); let i = 4u+c*${levels}u+u32(t);
     change += mix(grainAt(i).rgb,grainAt(i+1u).rgb,fract(t))*film[c];
   }
   d = max(vec3f(0),d+change);
@@ -409,7 +414,7 @@ fn magnified(print: vec3f, uv: vec2f, q: Place, foot: f32) -> vec3f {
   // How much of each dye gives this colour, on the way in and out together.
   let dyes = array<vec3f,3>(grainAt(1u).rgb,grainAt(2u).rgb,grainAt(3u).rgb);
   let goal = d*2.3025851; var a = l; for (var n=0; n<5; n++) { a = max(vec3f(1e-5),a+.5*(goal-tint(2.0*a))); }
-  let whole = tint(2.0*a); var p = vec3f(0); for (var c=0u; c<3u; c++) { p[c] = shareOf(a[c]); }
+  let whole = tint(2.0*a); var p = vec3f(0); for (var c=0u; c<3u; c++) { p[c] = shareOf(a[c]-.002); }
   // A microscope opens its lens as it magnifies, and then has little depth: at
   // 500 times only one layer is sharp. Cyan lies on top, then magenta, then
   // yellow, about 2.2 µm apart in 9 µm of gelatin. It is focused on the middle.

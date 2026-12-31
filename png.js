@@ -1,10 +1,61 @@
 // Writes PNG files of 16 bits per channel. A canvas can only write 8. Also runs
 // as a worker, so that packing a large print never holds up the picture.
-const table = new Uint32Array(256).map((_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ n >>> 1 : n >>> 1; return n })
+const table = new Uint32Array(2048)
+for (let i = 0; i < 2048; i++) {
+  let n = i < 256 ? i : table[i - 256]
+  if (i < 256) for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ n >>> 1 : n >>> 1
+  else n = table[n & 255] ^ n >>> 8
+  table[i] = n
+}
+// Eight bytes in one step, from eight tables.
 export function crc32(bytes, crc = 0) {
   crc = ~crc
-  for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 255] ^ crc >>> 8
+  let i = 0
+  for (const end = bytes.length - 7; i < end; i += 8) {
+    crc ^= bytes[i] | bytes[i + 1] << 8 | bytes[i + 2] << 16 | bytes[i + 3] << 24
+    crc = table[1792 + (crc & 255)] ^ table[1536 + (crc >>> 8 & 255)] ^ table[1280 + (crc >>> 16 & 255)] ^ table[1024 + (crc >>> 24)] ^
+      table[768 + bytes[i + 4]] ^ table[512 + bytes[i + 5]] ^ table[256 + bytes[i + 6]] ^ table[bytes[i + 7]]
+  }
+  for (; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 255] ^ crc >>> 8
   return ~crc >>> 0
+}
+// Checksums are remainders of polynomials. So those of two pieces give the one
+// of both together, without their bytes: the first is moved on by the length
+// of the second.
+function times(a, b) {
+  let sum = 0
+  for (let bit = 0x80000000; bit; bit >>>= 1) { if (a & bit) sum ^= b; b = b & 1 ? 0xedb88320 ^ b >>> 1 : b >>> 1 }
+  return sum >>> 0
+}
+const powers = [0x00800000] // one byte on, two, four and so on
+for (let i = 1; i < 40; i++) powers.push(times(powers[i - 1], powers[i - 1]))
+export function joined(first, second, length) {
+  for (let i = 0; length; i++, length = Math.floor(length / 2)) if (length % 2) first = times(powers[i], first)
+  return (first ^ second) >>> 0
+}
+// Checksum of a whole file. Every chunk of a PNG brings the one of its content
+// along, so a file written below needs only a few bytes for each megabyte.
+// Files of many small chunks, as a canvas writes them, are read in full.
+export async function crcOf(blob) {
+  const read = async (from, to) => new Uint8Array(await blob.slice(from, to).arrayBuffer())
+  const word = (b, i) => new DataView(b.buffer).getUint32(i)
+  let b = await read(0, 16)
+  if (b.length === 16 && word(b, 0) === 0x89504e47 && word(b, 4) === 0x0d0a1a0a) {
+    let crc = crc32(b.subarray(0, 12)), at = 8, size = word(b, 8), name = word(b, 12)
+    for (;;) {
+      const next = at + 12 + size, last = next >= blob.size
+      if (next > blob.size || name === 0x49444154 && size < 1 << 17 && at < 1 << 17) break
+      // The checksum of this chunk, then length and name of the next.
+      b = await read(next - 4, next + 8)
+      if (!last && b.length < 12) break
+      crc = crc32(b.subarray(0, last ? 4 : 8), joined(crc, word(b, 0), size + 4))
+      if (last) return crc
+      at = next; size = word(b, 4); name = word(b, 8)
+    }
+  }
+  let crc = 0
+  for (let at = 0; at < blob.size; at += 8 << 20) crc = crc32(await read(at, at + (8 << 20)), crc)
+  return crc
 }
 function chunk(name, body) {
   const b = new Uint8Array(12 + body.length), v = new DataView(b.buffer)
@@ -14,7 +65,13 @@ function chunk(name, body) {
   return b
 }
 const wide = 6 // bytes in a pixel
+const size = Uint8Array.from({ length: 256 }, (_, i) => Math.min(i, 256 - i)) // of a difference, whatever its sign
 
+// Of the pixels to the left, above and between: the one nearest to a + b − c.
+function nearest(a, b, c) {
+  const p = Math.abs(b - c), q = Math.abs(a - c), r = Math.abs(a + b - 2 * c)
+  return p <= q && p <= r ? a : q <= r ? b : c
+}
 // add() takes whole rows as [red, green, blue, unused] in 16 bits, top first.
 export function createPNG(width, height) {
   const head = new Uint8Array(13), v = new DataView(head.buffer), bytes = width * wide
@@ -22,25 +79,23 @@ export function createPNG(width, height) {
   const packer = new CompressionStream('deflate'), writer = packer.writable.getWriter()
   const packed = (async () => {
     const list = [], reader = packer.readable.getReader()
-    let held = [], size = 0
+    let held = [], total = 0
     const flush = () => {
-      const all = new Uint8Array(size); let at = 0
+      const all = new Uint8Array(total); let at = 0
       for (const part of held) { all.set(part, at); at += part.length }
-      list.push(chunk('IDAT', all)); held = []; size = 0
+      list.push(chunk('IDAT', all)); held = []; total = 0
     }
     for (;;) {
       const { done, value } = await reader.read()
       if (done) break
-      held.push(value); size += value.length
-      if (size > 1 << 20) flush()
+      held.push(value); total += value.length
+      if (total > 1 << 20) flush()
     }
-    if (size) flush()
+    if (total) flush()
     return list
   })()
   // The row and the one above begin with an empty pixel.
   let above = new Uint8Array(bytes + wide), row = new Uint8Array(bytes + wide)
-  const tries = [1, 2, 3, 4].map(kind => { const t = new Uint8Array(bytes + 1); t[0] = kind; return t })
-  const [sub, up, mean, paeth] = tries
   async function add(pixels) {
     const rows = pixels.length / 4 / width, out = new Uint8Array(rows * (bytes + 1))
     for (let y = 0; y < rows; y++) {
@@ -48,16 +103,19 @@ export function createPNG(width, height) {
         const value = pixels[from + c]
         row[to++] = value >> 8; row[to++] = value & 255
       }
-      // Keep the prediction which leaves the smallest differences.
-      const cost = [0, 0, 0, 0]
-      for (let i = wide, o = 1; o <= bytes; i++, o++) {
+      // Take the prediction which leaves the smallest differences, judged by one
+      // pixel in five. Whichever it is, nothing is lost.
+      let c1 = 0, c2 = 0, c3 = 0, c4 = 0
+      for (let i = wide; i < bytes + wide; i += i % wide === wide - 1 ? 4 * wide + 1 : 1) {
         const now = row[i], a = row[i - wide], b = above[i], c = above[i - wide]
-        const p = b - c, q = a - c, r = p + q, pa = p < 0 ? -p : p, pb = q < 0 ? -q : q, pc = r < 0 ? -r : r
-        const s0 = sub[o] = now - a, s1 = up[o] = now - b, s2 = mean[o] = now - (a + b >> 1), s3 = paeth[o] = now - (pa <= pb && pa <= pc ? a : pb <= pc ? b : c)
-        const n = v => (v = v << 24 >> 24) < 0 ? -v : v
-        cost[0] += n(s0); cost[1] += n(s1); cost[2] += n(s2); cost[3] += n(s3)
+        c1 += size[now - a & 255]; c2 += size[now - b & 255]; c3 += size[now - (a + b >> 1) & 255]; c4 += size[now - nearest(a, b, c) & 255]
       }
-      out.set(tries[cost.indexOf(Math.min(...cost))], y * (bytes + 1));
+      const least = Math.min(c1, c2, c3, c4), kind = least === c1 ? 1 : least === c2 ? 2 : least === c3 ? 3 : 4
+      let to = y * (bytes + 1); out[to++] = kind
+      if (kind === 1) for (let i = wide; i < bytes + wide; i++) out[to++] = row[i] - row[i - wide]
+      else if (kind === 2) for (let i = wide; i < bytes + wide; i++) out[to++] = row[i] - above[i]
+      else if (kind === 3) for (let i = wide; i < bytes + wide; i++) out[to++] = row[i] - (row[i - wide] + above[i] >> 1)
+      else for (let i = wide; i < bytes + wide; i++) out[to++] = row[i] - nearest(row[i - wide], above[i], above[i - wide]);
       [above, row] = [row, above]
     }
     await writer.write(out)
@@ -80,15 +138,12 @@ export async function turnPNG(blob, quarter) {
   // Undo the predictions in place. Every row begins with its kind.
   for (let y = 0; y < height; y++) {
     const row = y * (bytes + 1) + 1, kind = data[row - 1], over = row - bytes - 1
-    for (let i = 0; i < bytes; i++) {
+    if (kind === 1) for (let i = wide; i < bytes; i++) data[row + i] += data[row + i - wide]
+    else if (kind === 2) { if (y) for (let i = 0; i < bytes; i++) data[row + i] += data[over + i] }
+    else if (kind) for (let i = 0; i < bytes; i++) {
       const a = i < wide ? 0 : data[row + i - wide], b = y ? data[over + i] : 0
-      if (kind === 1) data[row + i] += a
-      else if (kind === 2) data[row + i] += b
-      else if (kind === 3) data[row + i] += a + b >> 1
-      else if (kind === 4) {
-        const c = i < wide || !y ? 0 : data[over + i - wide], p = b - c, q = a - c, pa = Math.abs(p), pb = Math.abs(q), pc = Math.abs(p + q)
-        data[row + i] += pa <= pb && pa <= pc ? a : pb <= pc ? b : c
-      }
+      if (kind === 3) data[row + i] += a + b >> 1
+      else data[row + i] += nearest(a, b, i < wide || !y ? 0 : data[over + i - wide])
     }
   }
   const q = (quarter % 4 + 4) % 4, [w, h] = q % 2 ? [height, width] : [width, height], png = createPNG(w, h)
@@ -109,7 +164,8 @@ if (globalThis.DedicatedWorkerGlobalScope && self instanceof DedicatedWorkerGlob
   let png, last = Promise.resolve()
   onmessage = ({ data }) => {
     last = last.then(async () => {
-      if (data.turn) postMessage({ blob: await turnPNG(data.blob, data.turn) })
+      if (data.sum) postMessage({ blob: data.sum, crc: await crcOf(data.sum) })
+      else if (data.turn) postMessage({ blob: await turnPNG(data.blob, data.turn) })
       else if (data.width) png = createPNG(data.width, data.height)
       else if (data.rows) await png.add(new Uint16Array(data.rows))
       else postMessage({ blob: await png.end() })

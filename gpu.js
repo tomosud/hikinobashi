@@ -58,7 +58,7 @@ export function createKit(device) {
     return b
   }
   const uniform = values => buffer(new Float32Array(values), GPUBufferUsage.UNIFORM)
-  const level = (t, i) => t.createView({ baseMipLevel: i, mipLevelCount: 1, dimension: '2d' })
+  const level = (t, i, layer = 0) => t.createView({ baseMipLevel: i, mipLevelCount: 1, baseArrayLayer: layer, arrayLayerCount: 1, dimension: '2d' })
 
   // [1 3 3 1]² tent. A plain 2 × 2 box leaves a visible lattice when a
   // blurred view is interpolated from these levels.
@@ -76,9 +76,9 @@ export function createKit(device) {
         + textureSampleLevel(source,smp,uv+vec2f(-o.x,o.y),0.0) + textureSampleLevel(source,smp,uv+vec2f(o.x,o.y),0.0);
   textureStore(dest,id.xy,c*.25);
 }`
-  function buildMips(encoder, t) {
+  function buildMips(encoder, t, layer = 0) {
     for (let i = 1; i < t.mipLevelCount; i++) {
-      compute(encoder, 'Reduce', reduceCode, [level(t, i - 1), level(t, i), linear],
+      compute(encoder, 'Reduce', reduceCode, [level(t, i - 1, layer), level(t, i, layer), linear],
         Math.max(1, t.width >> i), Math.max(1, t.height >> i))
     }
   }

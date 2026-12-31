@@ -24,18 +24,20 @@ async function query(store,method,...args){
     req.onerror=()=>reject(req.error)
   })
 }
+// Work on a file away from the page, which stays quick meanwhile.
+async function aside(job){
+  const worker=new Worker(import.meta.resolve('./png.js'),{type:'module'})
+  try{return await new Promise((resolve,reject)=>{
+    worker.onmessage=({data})=>data.error?reject(Error(data.error)):resolve(data)
+    worker.onerror=e=>reject(Error(e.message||'The file could not be read'))
+    worker.postMessage(job)
+  })}finally{worker.terminate()}
+}
 // The way a print hangs is kept beside the file, which stays as it was made.
 // Only a file which leaves is turned.
 export async function oriented(blob,turn){
   if(!turn)return blob
-  if(new DataView(await blob.slice(24,25).arrayBuffer()).getUint8(0)===16){
-    const worker=new Worker(import.meta.resolve('./png.js'),{type:'module'})
-    try{return await new Promise((resolve,reject)=>{
-      worker.onmessage=({data})=>data.blob?resolve(data.blob):reject(Error(data.error))
-      worker.onerror=e=>reject(Error(e.message||'The file could not be turned'))
-      worker.postMessage({blob,turn})
-    })}finally{worker.terminate()}
-  }
+  if(new DataView(await blob.slice(24,25).arrayBuffer()).getUint8(0)===16)return (await aside({blob,turn})).blob
   return new Promise(async resolve=>(await drawn(blob,turn)).toBlob(resolve,'image/png'))
 }
 // The picture on a canvas, turned clockwise by quarters. most: its long side.
@@ -208,7 +210,7 @@ async function save(list){
     }))
     const step=i=>{$('downloadPrints').textContent='Packing '+(i+1)+' of '+files.length}
     let part=0
-    for await(const {blob} of zip(files,{step}))download(blob,'Hikinobashi prints '+stamp(Date.now())+(++part>1?' part '+part:''))
+    for await(const {blob} of zip(files,{step,ahead:Math.max(2,Math.min(5,navigator.hardwareConcurrency>>1,(navigator.deviceMemory??8)>>1)),sum:async blob=>(await aside({sum:blob})).crc}))download(blob,'Hikinobashi prints '+stamp(Date.now())+(++part>1?' part '+part:''))
     return true
   }catch(error){
     console.error(error)

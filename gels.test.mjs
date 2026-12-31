@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { around, bands, fromSeen, gelBands, greyPaper, margins, toSeen } from './gels.js'
+import { around, bands, fromSeen, gelBands, greyPaper, margins, toSeen, turned } from './gels.js'
 import { wavelengths } from './spectra.js'
 
 const times = (m, v) => m.map(r => r.reduce((t, k, i) => t + k * v[i], 0))
@@ -34,5 +34,16 @@ test('clear film goes around any picture, widest where the pegs go', () => {
     const a = around(w, h), long = Math.max(w, h)
     assert.equal(a.width, w + 2 * a.side); assert.equal(a.height, h + a.side + a.top)
     assert.ok(Math.abs(a.top - long * margins.top) <= .5 && a.top >= a.side)
+  }
+})
+test('turned to its negative, black becomes clear, white dense, and a color its opposite', () => {
+  const clear = turned([0, 0, 0]), full = turned([1, 1, 1])
+  assert.ok(clear.every(v => v > .8 && v <= 1), clear.join(' ')); assert.ok(full.every(v => v < .06), full.join(' '))
+  // Brighter is always denser.
+  let last = [2, 2, 2]
+  for (let i = 0; i <= 20; i++) { const w = turned(Array(3).fill((i / 20) ** 2.2)); w.forEach((v, k) => assert.ok(v <= last[k] + 1e-9)); last = w }
+  for (const i of [0, 1, 2]) {
+    const w = turned([0, 1, 2].map(k => k === i ? .8 : .02))
+    assert.ok(w[i] < Math.min(...[0, 1, 2].filter(k => k !== i).map(k => w[k])) * .5, i + ': ' + w.join(' '))
   }
 })
