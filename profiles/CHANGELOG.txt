@@ -13,7 +13,8 @@ Durst Digital Light enlarger, and a Schott KG3 heat absorbing glass.
 film.js resamples the profiles to 81 bands at run time. It follows the
 published order of the upstream method (spectral upsampling, film layers,
 scattering, halation, DIR couplers, grain, enlarger, paper, viewing) and
-uses its published emulsion constants. The code was written for this
+uses its published emulsion constants, except that the size of the crystals
+is scaled for each film to its granularity (see film.js). The code was written for this
 project; the upstream renderer is not included.
 
 Reversal papers, made for this project

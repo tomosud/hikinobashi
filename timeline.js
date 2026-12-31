@@ -4,7 +4,7 @@ const mix = (a, b, t) => a + (b - a) * t
 export function between(a, b, t) {
   if (a === b || t === 0) return a
   const s = { ...a }
-  for (const key of ['x', 'y', 'angle', 'focus', 'zoom']) if (key in a) s[key] = mix(a[key], b[key], t)
+  for (const key of ['x', 'y', 'angle', 'focus', 'zoom', 'aperture', 'warm', 'tint']) if (key in a) s[key] = mix(a[key], b[key], t)
   s.bend = a.bend.map((v, i) => i > 8 ? b.bend[i] : mix(v, b.bend[i], t))
   s.tools = a.tools.map((p, i) => {
     const q = b.tools[i]
@@ -16,11 +16,15 @@ export function between(a, b, t) {
   return s
 }
 
-// How far apart two states can lie on the sheet, in sheet widths. Infinite
-// where the light itself differs.
+// How far apart two states can lie on the sheet, in sheet widths. The optics
+// count by how far they move or blur a point at the corner of the picture, and
+// brightness and colour so that a joined step stays within .002 stop.
 function apart(a, b) {
-  for (const key of ['aperture', 'color', 'format', 'zoom', 'focus']) if (a[key] !== b[key]) return Infinity
+  for (const key of ['color', 'format']) if (a[key] !== b[key]) return Infinity
+  const by = key => Math.abs((b[key] ?? 0) - (a[key] ?? 0))
   let d = Math.hypot(b.x - a.x, b.y - a.y) + Math.abs(b.angle - a.angle) * .7
+    + by('zoom') / a.zoom + by('focus') * .06 / Math.min(a.aperture, b.aperture) + by('aperture') / a.aperture * .1
+    + (by('warm') + by('tint')) * .014
   a.bend.forEach((v, i) => { d += i > 8 ? (v === b.bend[i] ? 0 : Infinity) : Math.abs(v - b.bend[i]) * .9 })
   a.tools.forEach((p, i) => {
     const q = b.tools[i]

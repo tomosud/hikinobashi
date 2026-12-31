@@ -1,10 +1,15 @@
 import { anchors, deform, flatSheet } from './geometry.js'
 import { ask, colorPad, dial } from './controls.js'
 import { createEngine, lensHeight } from './engine.js'
+import { newTrace } from './grain.js'
+import { scaleBar } from './scale.js'
+import { profile } from './film.js'
+import { describe, describeMono, notes } from './stocks.js'
 import { createScene } from './scene.js'
 import { Motion, settle, stepMS } from './motion.js'
 import { outline, shapes } from './optics.js'
-import { archive, download } from './prints.js'
+import { archive, connect, download } from './prints.js'
+import { Sheet, trays } from './bath.js'
 import { decodeHDR } from './radiance.js'
 import { sample } from './sample.js'
 import { readStrength } from './tone.js'
@@ -14,21 +19,24 @@ const $ = id => document.getElementById(id)
 const limit = (v, a, b) => Math.max(a, Math.min(b, v))
 const canvas = $('scene'), bench = $('bench')
 const motion = new Motion(shapes)
-const developSeconds = 60, fixSeconds = 2.4
+const developSeconds = 60, stopSeconds = 6, fixSeconds = 2.4
 const flat = { x: 0, y: 0, angle: 0, bend: flatSheet }
 
-let engine, scene, name = ''
-let settings = { aperture: 8, color: true, grade: 2, format: '120', aspect: 1.5 }
-let balance = [0, 0]
+let engine, scene
+let settings = { color: true, grade: 2, format: '120', aspect: 1.5 }
 let stage = 'load'          // load, bench, wet, fixed, print
 let busy = true, timer = 6, remaining = 0, total = 0
-let photo = null, layers = [] // the negative in the carrier, and all which reached this sheet
+let shots = [], layers = [] // photographs on the film in the carrier, and all which reached this sheet
+let adding = null           // photographs on their way onto the film
+const sheet = new Sheet()    // the paper in the trays
+let dips = [], soaked = 0, traces = []
 let run = null, waiting = null, pending = [], selected = null, focusLight = true
-let progress = 0, fixing = 0, png = null, refilter = false
+let progress = 0, fixing = 0, png = null
 let dirty = true, clock = performance.now(), last = clock
 
 const state = () => ({ ...settings, ...motion.pose() })
-const options = () => ({ film: $('film').value, paper: $('paper').value, format: settings.format })
+const options = () => ({ film: $('film').value, paper: $('paper').value, format: settings.format,
+  share: $('overlap').value === 'average' ? 1 / Math.max(1, engine.negative.shots) : 1 })
 
 function notice(title, message) {
   $('notice').querySelector('h2').textContent = title
@@ -59,7 +67,7 @@ function frameHeight() {
   const h = stage === 'bench' && i !== null ? Math.min(motion.tools[i].height, motion.ceiling) : 0
   const base = near ?? { z: viewGoal.z, distance: viewGoal.distance }, k = limit((h - .55) / .6, 0, 1), p = viewGoal.pitch
   const z = base.z + k * Math.max(0, h / 2 - base.z), up = h - z
-  const distance = Math.max(base.distance, (up * Math.cos(p) + .12 + .36 * k) / .298 + up * Math.sin(p))
+  const distance = Math.max(base.distance, h && (up * Math.cos(p) + .12 + .36 * k) / .298 + up * Math.sin(p))
   near = distance > base.distance ? base : null
   if (near || viewGoal.distance !== distance) { viewGoal.z = near ? z : base.z; viewGoal.distance = distance; dirty = true }
 }
@@ -70,8 +78,11 @@ function look(next = viewName, rate = 7) {
     bench: { x: 0, y: -.05, z: .8, yaw: .46, pitch: .33, distance: Math.max(4.9, d * 1.7) },
     work: { x: 0, y: .03, z: .03, yaw: .16, pitch: .84, distance: d * 1.12 },
     top: { x: 0, y: .02, z: 0, yaw: 0, pitch: 1.5, distance: d },
-    tray: { x: 0, y: .03, z: 0, yaw: .08, pitch: 1.12, distance: fitDistance(.66) },
+    tray: { x: trays.gap / 2, y: .05, z: 0, yaw: 0, pitch: 1.08, distance: fitTrays() },
+    stop: { x: trays.gap, y: .03, z: 0, yaw: .06, pitch: 1.2, distance: fitDistance(.72) },
     print: { x: 0, y: .02, z: 0, yaw: 0, pitch: 1.553, distance: fitDistance(.8) },
+    // As through a grain focuser: 1 mm of the picture is 8 cm on the screen.
+    grain: { x: stage === 'wet' || stage === 'fixed' ? sheet.tray * trays.gap : 0, y: 0, z: 0, yaw: 0, pitch: 1.553, distance: .02 },
   }[next]
   viewGoal.shift = shift
   viewRate = rate; dirty = true
@@ -79,6 +90,7 @@ function look(next = viewName, rate = 7) {
   document.querySelectorAll('[data-view]').forEach(b => b.classList.toggle('on', b.dataset.view === next))
 }
 document.querySelectorAll('[data-view]').forEach(b => b.onclick = () => look(b.dataset.view))
+const fitTrays = () => Math.max((1 / settings.aspect + .42) / .8, (trays.gap + 1.36) * size.height / size.width) / .597
 function resize() {
   size.width = Math.max(1, bench.clientWidth); size.height = Math.max(1, bench.clientHeight)
   look(viewName)
@@ -101,7 +113,7 @@ function lightRoom(dt) {
     white: stage === 'print' ? 1 : 0,
     // From above, the enlarger would stand between the eye and the paper.
     head: (stage === 'bench' || stage === 'load') && !(view.pitch > 1.1 && eyeHeight() > motion.ceiling) ? 1 : 0,
-    ripple: stage === 'wet' ? .13 : stage === 'fixed' ? .06 : 0,
+    ripple: stage === 'wet' ? sheet.held ? .19 : .13 : stage === 'fixed' ? .06 : 0,
   }
   // A tungsten filament warms fast and cools a little slower.
   const rate = { lamp: goal.lamp > room.lamp ? 24 : 13, safe: goal.safe > room.safe ? 2.6 : 12, white: 5, head: 6, ripple: 1.6 }
@@ -113,10 +125,22 @@ function lightRoom(dt) {
   }
   room.tray = stage === 'wet' || stage === 'fixed' ? 1 : 0
   room.tools = stage === 'bench' || stage === 'load'
-  room.paper = stage === 'print' ? 'print' : room.tray ? 'wet' : 'project'
+  room.paper = stage === 'print' ? 'print' : stage === 'fixed' ? 'fixed' : room.tray ? closeBy() && sharp ? 'sharp' : 'wet' : 'project'
+  room.carry = sheet.shape(); room.sheet = sheet
   room.selected = motion.held?.tool ?? selected ?? -1
   if (room.ripple > .003) { room.time += dt; moving = true }
   return moving
+}
+
+// Close to a sheet in the developer, the part in sight is developed in full
+// detail. Returns that part, from 0 to 1 across the sheet.
+let sharp = false
+function closeBy() {
+  if (stage !== 'wet' || view.distance > .4 || sheet.held || !sheet.lying) return null
+  const [mx, my] = sheet.middle(), w = size.width, h = size.height
+  const at = [[0, 0], [w, 0], [0, h], [w, h]].map(p => ground(...p)), x = at.map(p => p[0] - mx + .5), y = at.map(p => (p[1] - my) * engine.aspect + .5)
+  const part = [Math.min(...x) - .004, Math.min(...y) - .004, Math.max(...x) + .004, Math.max(...y) + .004].map(v => limit(v, 0, 1))
+  return part[2] > part[0] && part[3] > part[1] ? part : null
 }
 
 // ---- Handling ---------------------------------------------------------------
@@ -158,6 +182,10 @@ function paperAt(x, y) {
   return { anchor: corner ? [Math.round(u), Math.round(v)] : du < dv ? [Math.round(u), .5] : [.5, Math.round(v)] }
 }
 const handling = () => stage === 'bench' && !busy
+// The sheet can be carried between the trays once its light has been added up.
+const carrying = () => stage === 'wet' && !busy && engine.idle
+const onSheet = (x, y) => sheet.find(z => ground(x, y, z))
+const aimSheet = () => sheet.aim(...ground(drag.x, drag.y, sheet.level))
 function touched() { dirty = true }
 
 canvas.onpointerdown = e => {
@@ -167,6 +195,15 @@ canvas.onpointerdown = e => {
   canvas.setPointerCapture(e.pointerId)
   drag = { id: e.pointerId, x, y, kind: 'orbit' }
   if (e.button === 1) drag.kind = 'pan'
+  else if (carrying()) {
+    const at = e.button === 0 && onSheet(x, y)
+    if (at) {
+      drag.kind = 'sheet'; sheet.grab(...at); aimSheet()
+      // Both trays have to be in sight.
+      if (viewName !== 'tray' || viewGoal.distance < fitTrays() * .97 || Math.abs(viewGoal.x - trays.gap / 2) > .2) look('tray', 5)
+      refresh()
+    }
+  }
   else if (handling()) {
     if (e.button === 2) {
       // Your own hand is never above your eyes.
@@ -184,7 +221,7 @@ canvas.onpointerdown = e => {
       } else selected = null
     }
   }
-  canvas.style.cursor = drag.kind === 'tool' || drag.kind === 'paper' || drag.kind === 'edge' ? 'grabbing' : 'move'
+  canvas.style.cursor = drag.kind === 'sheet' || drag.kind === 'tool' || drag.kind === 'paper' || drag.kind === 'edge' ? 'grabbing' : 'move'
   touched()
 }
 canvas.onpointermove = e => {
@@ -194,12 +231,13 @@ canvas.onpointermove = e => {
     if (scene && handling()) {
       const p = toolAt(x, y) !== null ? 'grab' : paperAt(x, y)
       canvas.style.cursor = !p ? '' : p === 'grab' || p.sheet ? 'grab' : 'pointer'
-    } else canvas.style.cursor = ''
+    } else canvas.style.cursor = scene && carrying() && onSheet(x, y) ? 'grab' : ''
     return
   }
   if (e.pointerId !== drag.id) return
   const dx = x - drag.x, dy = y - drag.y
-  if (drag.kind === 'orbit') {
+  if (drag.kind === 'sheet') { /* follows in every step, also while the camera moves */ }
+  else if (drag.kind === 'orbit') {
     viewGoal.yaw = limit(viewGoal.yaw - dx * .006, -2.4, 2.4); viewGoal.pitch = limit(viewGoal.pitch + dy * .005, .1, 1.553); viewRate = 18
   } else if (drag.kind === 'pan') {
     const a = ground(drag.x, drag.y), b = ground(x, y)
@@ -255,7 +293,8 @@ function slide([x, y], z, dx, dy) {
 }
 function drop() {
   if (!drag) return
-  const paper = drag.kind === 'paper'
+  const paper = drag.kind === 'paper' || drag.kind === 'sheet'
+  sheet.release()
   if (motion.held) motion.release(drag.kind === 'tool' && !drag.free ? ground(drag.px, drag.py) : undefined)
   drag = null; canvas.style.cursor = ''
   if (paper) refresh()
@@ -271,6 +310,7 @@ canvas.addEventListener('wheel', e => {
   e.preventDefault()
   if (!scene) return
   const n = -limit(e.deltaMode ? e.deltaY / 3 : e.deltaY / 100 || e.deltaX / 100, -3, 3), [x, y] = local(e)
+  if (drag?.kind === 'sheet') { sheet.lift(n * .02); touched(); return }
   const i = handling() ? motion.held?.tool ?? (drag ? null : toolAt(x, y)) : null
   if (i !== null) {
     selected = i
@@ -280,7 +320,7 @@ canvas.addEventListener('wheel', e => {
     else { motion.resize(i, Math.exp(n * .09)); frameHeight() }
   } else if (!drag) {
     // Move toward the point under the cursor.
-    const d = limit(viewGoal.distance * Math.exp(-n * .13), .045, 9), k = 1 - d / viewGoal.distance, [gx, gy] = ground(x, y)
+    const d = limit(viewGoal.distance * Math.exp(-n * (viewGoal.distance < .5 ? .2 : .13)), stage === 'bench' ? .003 : 4e-5, 9), k = 1 - d / viewGoal.distance, [gx, gy] = ground(x, y)
     viewGoal.x += (limit(gx, -1.4, 1.4) - viewGoal.x) * k; viewGoal.y += (limit(gy, -1.2, 1.4) - viewGoal.y) * k
     viewGoal.z *= Math.min(1, 1 - k * .8); viewGoal.distance = d; near = null; viewRate = 13
   }
@@ -300,17 +340,17 @@ const mm = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2) + ' mm'
 const focusDial = dial($('focus'), { label: 'Focus', min: -1, max: 1, value: 0, format: v => mm(v * 60), change: v => { motion.setOptics({ focus: v }); touched() } })
 dial($('zoom'), { label: 'Enlarge', min: .5, max: 2.5, value: .93, format: v => v.toFixed(2) + '×', change: v => { motion.setOptics({ zoom: v }); touched() } })
 const fstops = [4, 5.6, 8, 11, 16, 22]
-dial($('aperture'), { label: 'Lens', min: 0, max: 5, value: 2, stops: [0, 1, 2, 3, 4, 5], format: v => 'f/' + fstops[v], change: v => { settings = { ...settings, aperture: fstops[v] }; change() } })
-const pad = colorPad($('pad'), (x, y) => { balance = [x, y]; refilter = true; touched() })
+const fstop = v => fstops[v] ?? Number((4 * 2 ** (v / 2)).toFixed(1))
+dial($('aperture'), { label: 'Lens', min: 0, max: 5, value: 2, stops: [0, 1, 2, 3, 4, 5], marks: fstops, format: v => 'f/' + fstop(v), change: v => { motion.setOptics({ stop: v }); touched() } })
+const pad = colorPad($('pad'), (x, y) => { motion.setOptics({ warm: x, tint: y }); touched() })
 $('controls').onclick = () => { const on = $('panel').classList.toggle('open'); $('controls').setAttribute('aria-pressed', on) }
 $('neutral').onclick = () => pad.set(0, 0)
-// Settings that jump split the exposure at this instant.
-function change() { run?.sample(clock, state()); touched() }
-function filter() {
-  // Moving toward warm removes yellow light filtration, as at a color head.
-  const cc = engine.filter([0, -40 * balance[1], -40 * balance[0]], $('carrier').value === 'filed')
+let hue = { warm: 0, tint: 0 }
+function filter(draft = false) {
+  hue = motion.pose()
+  const cc = engine.filter(hue, $('carrier').value === 'filed', draft)
   $('pack').innerHTML = ['C', 'M', 'Y'].map((c, i) => `<span>${c} ${cc[i].toFixed(1)}</span>`).join('')
-  refilter = false; dirty = true
+  dirty = true
 }
 
 // ---- Sheet, timer and baths -------------------------------------------------
@@ -318,33 +358,55 @@ function refresh() {
   document.body.dataset.stage = stage
   const onBench = stage === 'bench'
   $('wait').hidden = !busy
-  $('panel').inert = busy || !!run || !!waiting
+  $('panel').inert = busy
+  // Whatever a hand can turn stays free under the lamp. Film, carrier and paper
+  // cannot be changed there.
+  const lamp = !!run || !!waiting
+  $('materials').disabled = $('gradeSet').disabled = lamp
+  $('open').disabled = $('add').disabled = busy || lamp && !run
   // An exposed sheet stays what it is. Another negative may follow on it.
   for (const id of ['stock', 'paper']) { $(id).disabled = total > 0; $(id).title = total ? 'Start a new sheet to change this' : '' }
-  $('tones').disabled = !photo?.encoded
+  $('tones').disabled = !!adding || !shots.some(s => s.encoded)
+  $('overlapRow').hidden = shots.length < 2
+  $('filename').textContent = shots.length > 1 ? `${shots[0].name} + ${shots.length - 1}` : shots[0]?.name ?? ''
+  $('filename').title = shots.map(s => s.name).join('\n')
   document.querySelectorAll('.color').forEach(l => l.hidden = !settings.color)
-  $('head').hidden = !settings.color; $('gradeRow').hidden = settings.color
+  $('head').hidden = !settings.color; $('gradeSet').hidden = settings.color
   $('timer').hidden = $('delayRow').hidden = !onBench; $('bath').hidden = stage !== 'wet' && stage !== 'fixed'
-  $('next').hidden = !onBench || !total; $('next').disabled = !!run || !!waiting
+  $('next').hidden = !onBench || !total; $('next').disabled = lamp
   $('discard').hidden = !(onBench && total > 0) && stage !== 'print'
-  $('discard').disabled = !!run || !!waiting
+  $('discard').disabled = lamp
   const p = $('primary')
-  p.disabled = busy || (stage === 'fixed' && fixing < 1)
+  p.disabled = busy || onBench && !lamp && !!adding || stage === 'wet' && sheet.tray === 1 && !sheet.held || (stage === 'fixed' && fixing < 1)
   const [icon, label] = onBench ? waiting ? ['stop', 'Cancel'] : run ? ['pause', 'Pause'] : ['expose', remaining ? 'Resume' : total ? 'Expose again' : 'Expose']
     : stage === 'wet' ? ['stop', 'Stop'] : stage === 'fixed' ? ['light', 'Lights on'] : ['save', 'Save PNG']
   p.querySelector('use').setAttribute('href', '#i-' + icon); p.querySelector('span').textContent = label
-  $('phase').textContent = stage === 'wet' ? 'Developer' : fixing < 1 ? 'Stop and fix' : 'Fixed'
   $('speed').hidden = stage !== 'wet'
-  $('time').disabled = $('delay').disabled = !!run || !!waiting
+  $('time').disabled = $('delay').disabled = lamp
   if (!run) $('time').value = (remaining || timer).toFixed(2)
   $('focusLight').setAttribute('aria-pressed', focusLight)
+  if (!busy) about()
   document.body.classList.toggle('lit', !!run)
-  $('hint').textContent = busy ? '' : onBench ? waiting ? 'The lamp comes on in a moment. Take hold of a tool or the paper' : run ? 'Exposing. Shade with a tool or hold the right button for your hand'
-    : total ? 'The image is latent. Expose again, open another photo to add it, or develop' : focusLight ? 'Focus light. The paper is safe until you expose' : 'Safelight'
-    : stage === 'wet' ? 'Stop when the shadows look right' : stage === 'fixed' ? 'Red light hides the colors. Turn on the lights' : 'Kept in Prints'
+  $('hint').textContent = busy ? '' : onBench ? waiting ? 'The lamp comes on in a moment. Take hold of a tool or the paper' : run ? 'Exposing. Turn any dial, shade with a tool, or hold the right button for your hand'
+    : adding ? `Adding to the negative, ${adding.done} of ${adding.total}`
+    : total ? 'The image is latent. Expose again, change the negative, or develop' : focusLight ? 'Focus light. The paper is safe until you expose' : 'Safelight'
+    : stage === 'wet' ? $('hint').textContent : stage === 'fixed' ? 'Red light hides the colors. Turn on the lights' : 'Kept in Prints'
   $('info').textContent = total ? `Exposed ${total.toFixed(2)} s` : engine ? `${engine.width} × ${engine.height}` : ''
   dirty = true
 }
+// What the film and paper in use are like.
+async function about() {
+  const mono = !settings.color, f = $('film'), p = $('paper'), open = $('about').getAttribute('aria-expanded') === 'true'
+  $('aboutFilm').textContent = mono ? notes.mono[1] : notes[f.value][1]
+  $('aboutPaper').textContent = mono ? '' : notes[p.value][1]
+  $('card').hidden = !open
+  const stocks = engine?.negative.stocks
+  if (!open || !stocks) return
+  if (mono) { $('card').innerHTML = describeMono($('grade').value); return }
+  const keys = [f.value, p.value], raw = await Promise.all(keys.map(profile))
+  if (keys[0] === f.value && keys[1] === p.value) $('card').innerHTML = [f, p].map((s, i) => describe(keys[i], s.selectedOptions[0].text, raw[i], i ? stocks.paper : stocks.film)).join('')
+}
+$('about').onclick = () => { $('about').setAttribute('aria-expanded', $('about').getAttribute('aria-expanded') !== 'true'); about() }
 function setTime(t) { timer = limit(Math.round((Number(t) || timer) * 100) / 100, .05, 99.99); remaining = 0; refresh() }
 // Tenths of a second; hundredths with Shift.
 const adjust = (n, fine) => { if (!run && !waiting) setTime((Number($('time').value) || timer) + n * (fine ? .01 : .1)) }
@@ -372,45 +434,66 @@ for (const [id, n] of [['plus', 1], ['minus', -1]]) {
 }
 
 function newSheet() {
-  if (engine.negative.fit.some(v => v < 1)) { reload(false); return } // give the photo a sheet of its own shape
-  engine.clear(); pending = []; layers = []; total = remaining = progress = fixing = 0; png = null; waiting = null
+  if (engine.negative.fit.some(v => v < .999)) { reload(false); return } // give the photo a sheet of its own shape
+  engine.clear(); pending = []; layers = []; traces = []; room.grain = null; sheet.lay(engine.aspect); total = remaining = progress = fixing = 0; png = null; waiting = null
   motion.clearPaper(); stage = 'bench'; look('work', 5); refresh()
 }
 // The lamp waits a moment after the button, time to take hold of a tool.
 function start(seconds) {
-  if (refilter) filter()
   const delay = Number($('delay').value)
   if (delay) waiting = { until: clock + delay * 1000, seconds }
   else light(seconds)
   refresh()
 }
 function light(seconds) {
-  waiting = null; layers.push({ name, film: $('film').selectedOptions[0].text })
+  waiting = null; layers.push({ name: shots.map(s => s.name).join(' + '), film: $('film').selectedOptions[0].text })
   run = new Exposure(clock, seconds, state()); refresh()
 }
 function stop() {
   if (waiting) { waiting = null; refresh() }
   if (!run) return
-  run.sample(clock, state()); pending.push(...run.take())
+  run.sample(clock, state()); keep()
   total += run.seconds; remaining = Math.max(0, (run.end - run.last) / 1000)
   if (remaining < .005) remaining = 0
   run = null; refresh()
 }
 let most = 0
 let blank = false // the tray shows this sheet, not the last one
-function develop() { stage = 'wet'; progress = 0; blank = false; look('tray', 4); selected = null; refresh(); addUp() }
+function develop() {
+  stage = 'wet'; sharp = false; progress = soaked = 0; dips = []; blank = false; sheet.lay(engine.aspect); look('tray', 4);
+   selected = null; $('hint').textContent = ''; refresh(); addUp()
+}
 // Nothing else needs the GPU now, so do not wait for the next picture. This
 // also goes on while the page is in the background.
 async function addUp() {
   while (pending.length) engine.expose(...pending.shift())
   engine.commit()
+  // The grain which the lens has put on this sheet.
+  room.grain = engine.grain(traces, state())
   while (stage === 'wet' && !engine.idle) { engine.work(45); await engine.device.queue.onSubmittedWorkDone() }
 }
-function finish() { stage = 'fixed'; fixing = 0; engine.develop({ ...state(), progress }, true); refresh() }
+function finish() {
+  if (drag?.kind === 'sheet') drop()
+  stage = 'fixed'; fixing = 0; engine.develop(state(), true)
+  if (view.distance > .5) look('stop', 3)
+  refresh()
+}
+// Take what the timer has collected, and note which part of the film each part
+// of the sheet saw, and how sharply.
+function keep() {
+  const t = traces[layers.length - 1] ??= newTrace(engine.negative.look().seed)
+  for (const step of run.take()) {
+    pending.push(step)
+    engine.note(t, { ...between(step[0], step[1], .5), aspect: settings.aspect, format: settings.format }, step[2])
+  }
+}
 function lightsOn() {
-  stage = 'print'; look('print', 4); refresh()
+  // The dry print lies on the bench again, just where you are looking.
+  view.x -= trays.gap; stage = 'print'
+  if (view.distance > .5) look('print', 4); else viewGoal.x -= trays.gap
+  refresh()
   const each = key => [...new Set(layers.map(l => l[key]))].join(' + ')
-  const meta = { name: each('name'), seconds: total, color: settings.color, aperture: settings.aperture, grade: settings.grade,
+  const meta = { name: each('name'), seconds: total, color: settings.color, aperture: fstop(motion.aim.stop), grain: room.grain, grade: settings.grade,
     film: each('film'), paper: $('paper').selectedOptions[0].text, width: engine.width, height: engine.height, pack: engine.pack }
   $('saved').textContent = 'Saving'
   png = engine.exportPNG()
@@ -420,7 +503,7 @@ function lightsOn() {
 $('primary').onclick = async () => {
   if (busy) return
   if (stage === 'bench') run || waiting ? stop() : start(remaining || timer)
-  else if (stage === 'wet') finish()
+  else if (stage === 'wet') { if (engine.idle) { sheet.carry(1); look('tray', 5); refresh() } }
   else if (stage === 'fixed') lightsOn()
   else if (stage === 'print') download(await png, 'Hikinobashi-print')
 }
@@ -432,9 +515,9 @@ $('focusLight').onclick = () => { focusLight = !focusLight; refresh() }
 
 window.addEventListener('keydown', e => {
   if (busy || e.target.closest('input,select,dialog') || document.querySelector('dialog[open]')) return
-  const digit = { Digit1: 'bench', Digit2: 'work', Digit3: 'top' }[e.code]
+  const digit = { Digit1: 'bench', Digit2: 'work', Digit3: 'top', Digit4: 'grain' }[e.code]
   if (digit) look(digit)
-  else if (e.code === 'KeyF') look(stage === 'bench' ? viewName : stage === 'print' ? 'print' : 'tray')
+  else if (e.code === 'KeyF') look(stage === 'bench' ? viewName : stage === 'print' ? 'print' : stage === 'fixed' ? 'stop' : 'tray')
   else if (e.code === 'KeyL' && stage === 'bench') $('focusLight').click()
   else if (e.code === 'Space' && !e.repeat && stage === 'bench') $('primary').click()
   else if (e.key.startsWith('Arrow') && handling()) {
@@ -457,57 +540,117 @@ async function prepare(message, job) {
   await new Promise(r => setTimeout(r, 40))
   try {
     while (pending.length) engine.expose(...pending.shift())
-    await job(); filter(); return true } catch (error) { console.error(error); notice('That did not work', error.message || String(error)); return false } finally { busy = false; refresh() }
+    await job(); filter(); return true
+  } catch (error) { console.error(error); notice('That did not work', error.message || String(error)); return false } finally { busy = false; refresh() }
 }
-// keep: put the photo in the carrier and leave sheet and tools as they are.
-async function load(source, keep = false) {
-  const input = await source.read()
+const wrong = 'Choose a JPEG, PNG, WebP, AVIF or Radiance HDR image.'
+// Read a photograph and judge its tones. This needs no GPU, so the next one is
+// read while the last one is added.
+async function decode(source) {
+  const input = await source.read(), encoded = !input.linear && !input.texture
   const long = Math.max(input.width, input.height), ratio = 4096 / long
   const dims = { width: Math.max(8, Math.round(input.width * ratio)), height: Math.max(8, Math.round(input.height * ratio)) }
   let next = input
-  if (!input.linear) {
-    // Keep native pixels; only sources beyond 8192 px are reduced here.
+  // Keep native pixels; only sources beyond 8192 px are reduced here. Clear
+  // parts of a picture are white, like paper.
+  if (encoded && (long > 8192 || !source.solid)) {
     const k = Math.min(1, 8192 / long)
     next = new OffscreenCanvas(Math.max(1, Math.round(input.width * k)), Math.max(1, Math.round(input.height * k)))
     const c = next.getContext('2d')
     c.fillStyle = '#fff'; c.fillRect(0, 0, next.width, next.height); c.imageSmoothingQuality = 'high'
-    c.drawImage(input, 0, 0, next.width, next.height)
+    c.drawImage(input, 0, 0, next.width, next.height); input.close?.()
   }
-  const encoded = !input.linear && !input.texture
-  const ok = await prepare('Preparing the negative', () => {
-    const tone = $('tones').value === 'auto' && encoded ? readStrength(next) : Number($('tones').value) || 0
-    return engine.load(next, dims, { ...options(), tone }, keep)
+  const tone = $('tones').value === 'auto' && encoded ? readStrength(next) : Number($('tones').value) || 0
+  return { source, image: next, dims, encoded, tone }
+}
+// Read ahead by one, and pass over files which cannot be opened.
+async function* photographs(sources) {
+  const missed = [], start = s => s && decode(s).catch(error => { console.error(error); missed.push(s.name) })
+  let ahead = start(sources[0])
+  for (let i = 0; i < sources.length; i++) {
+    const now = ahead
+    ahead = now.then(() => start(sources[i + 1]))
+    const photo = await now
+    if (photo) { yield photo; photo.image.close?.() }
+  }
+  if (missed.length) notice(missed.length > 1 ? 'Some files could not be opened' : 'Could not open ' + missed[0], (missed.length > 1 ? missed.join(', ') + '. ' : '') + wrong)
+}
+const shotOf = p => ({ name: p.source.name, read: p.source.read, solid: p.source.solid, encoded: p.encoded, sample: p.source.sample })
+// A new negative of one photograph, or of several on top of each other.
+// keep: leave the sheet and the tools as they are.
+async function load(sources, keep = false) {
+  const again = sources.every(s => shots.includes(s))
+  let next = []
+  const ok = await prepare(sources.length > 1 ? `Reading ${sources.length} photos` : 'Preparing the negative', async () => {
+    for await (const p of photographs(sources)) {
+      if (next.length) await engine.add(p.image, p.tone)
+      else await engine.load(p.image, p.dims, { ...options(), tone: p.tone, share: 1 }, { keep, more: sources.length > 1 })
+      next.push(shotOf(p))
+      if (sources.length > 1) $('wait').textContent = `Adding ${next.length} of ${sources.length}`
+    }
+    if (next.length > 1 || next.length && sources.length > 1) await engine.restock(options())
   })
-  if (!ok) return
-  if (source !== photo) misfocus()
-  photo = { ...source, encoded }; name = source.name; $('filename').textContent = name
+  if (!ok || !next.length) return
+  shots = next
+  if (!again) misfocus()
   if (keep) { remaining = 0; refresh(); return }
   settings = { ...settings, aspect: engine.aspect }
   motion.reset(engine.aspect)
   newSheet()
 }
-const reload = keep => load(photo, keep).catch(error => notice('Could not read the photo again', error.message))
+const reload = keep => load(shots, keep)
+// More photographs on the film in the enlarger. Reading and adding goes on
+// behind whatever you do. The film is developed once, when all are there and
+// the lamp is off.
+let queue = []
+async function add(sources) {
+  queue.push(...sources)
+  if (adding) { adding.total += sources.length; refresh(); return }
+  adding = { done: 0, total: sources.length }; refresh()
+  try {
+    while (queue.length) {
+      for await (const p of photographs(queue.splice(0))) {
+        await engine.add(p.image, p.tone); shots.push(shotOf(p)); adding.done++; refresh()
+      }
+    }
+    while (run || waiting || busy) await new Promise(r => setTimeout(r, 60))
+    if (adding.done) await prepare('Developing the film', () => engine.restock(options()))
+    if (total) remaining = 0
+  } catch (error) { console.error(error); notice('That did not work', error.message || String(error)) }
+  adding = null; refresh()
+}
 // A fresh negative never sits exactly in focus.
 function misfocus() {
   const f = (Math.random() < .5 ? -1 : 1) * (.24 + Math.random() * .16)
   focusDial.set(f); motion.setOptics({ focus: f })
 }
-async function open(file) {
-  if (!file || busy || run || waiting) return
-  let keep = false
+// how: 'new' for a new negative, 'add' for the one in the enlarger, or ask.
+async function open(files, how) {
+  const sources = [...files ?? []].map(file => ({ name: file.name, solid: /jpe?g$/i.test(file.type),
+    read: async () => /\.hdr$/i.test(file.name) ? decodeHDR(await file.arrayBuffer()) : createImageBitmap(file) }))
+  if (!sources.length || busy || waiting) return
+  if (stage !== 'bench') {
+    if (stage !== 'print' && !confirm('Discard this sheet and load a new negative?')) return
+    how = 'new'
+  }
+  how ??= shots.every(s => s.sample) ? 'new' : await ask($('which'))
+  if (how === 'add') { add(sources); return }
+  if (how !== 'new' || adding || run) { if (how === 'new') notice('One moment', 'Wait until the lamp is off and all photos are on the negative.'); return }
+  let same = false
   if (total && stage === 'bench') {
     const answer = await ask($('again'))
     if (answer === 'cancel') return
-    keep = answer === 'keep'
-  } else if (total && stage !== 'print' && !confirm('Discard this sheet and load a new negative?')) return
-  const source = { name: file.name, read: async () => /\.hdr$/i.test(file.name) ? decodeHDR(await file.arrayBuffer()) : createImageBitmap(file) }
-  try { await load(source, keep) }
-  catch (error) { console.error(error); notice('Could not open that file', 'Choose a JPEG, PNG, WebP, AVIF or Radiance HDR image.') }
+    same = answer === 'keep'
+  }
+  await load(sources, same)
 }
-$('open').onclick = () => $('file').click()
-$('file').onchange = e => { const f = e.target.files[0]; e.target.value = ''; open(f) }
-bench.ondragover = e => e.preventDefault()
-bench.ondrop = e => { e.preventDefault(); open(e.dataTransfer.files[0]) }
+let into = 'new'
+$('open').onclick = () => { into = 'new'; $('file').click() }
+$('add').onclick = () => { into = 'add'; $('file').click() }
+$('file').onchange = e => { const files = [...e.target.files]; e.target.value = ''; open(files, into) }
+// Anywhere on the page. The browser would otherwise leave it for the photo.
+window.ondragover = e => e.preventDefault()
+window.ondrop = e => { e.preventDefault(); open([...e.dataTransfer.files]) }
 // Slides print on reversal paper, negatives on the others. Changing one side
 // brings back the last matching choice on the other.
 const isSlide = id => Number(/slide/i.test($(id).selectedOptions[0].parentNode.label))
@@ -525,6 +668,7 @@ for (const id of ['film', 'paper', 'format']) $(id).onchange = async () => {
   else settings = { ...settings, format: old }
 }
 $('tones').onchange = () => reload(true)
+$('overlap').onchange = () => prepare('Developing the film', () => engine.restock(options()))
 $('carrier').onchange = () => filter()
 $('stock').onchange = () => {
   settings = { ...settings, color: $('stock').value === 'color' }
@@ -532,7 +676,7 @@ $('stock').onchange = () => {
   if (!settings.color && isSlide('film')) { $('film').value = chosen.film[0]; $('film').onchange() }
   refresh()
 }
-$('grade').onchange = () => { settings = { ...settings, grade: Number($('grade').value) }; touched() }
+$('grade').onchange = () => { settings = { ...settings, grade: Number($('grade').value) }; about(); touched() }
 
 // ---- Frame loop ----------------------------------------------------------------
 let effort = 4, inFlight = 0, spare = 13 // ms of GPU time per picture
@@ -553,6 +697,12 @@ function watch(sent) {
   })
 }
 function overlay() {
+  for (const [id, x] of [['tagA', 0], ['tagB', trays.gap]]) {
+    const on = room.tray && view.distance > 1.1, el = $(id)
+    el.hidden = !on
+    if (on) { const p = screen([x, .5 / settings.aspect + trays.margin + .1, 0]); el.style.transform = `translate(${p.x}px,${p.y}px) translate(-50%,0)` }
+  }
+  scaleBar($('scale'), view.distance < .5 ? view.distance * .597 / size.height * 250000 : 0)
   const t = selected !== null && stage === 'bench' ? motion.tools[selected] : null
   const show = !!t && t.z > .004
   if (drag?.kind === 'paper') {
@@ -569,7 +719,16 @@ function overlay() {
     chip.style.transform = `translate(${limit(a.x + 10, 4, size.width - 70)}px,${limit(a.y - 24, 4, size.height - 24)}px)`
   }
 }
-let slow = 9, drawing = 0, drawn = 0, settled = 0, ticks = 0, before = motion.pose()
+// Four steps of the hand pass for one straight movement of the sheet.
+function join(list) {
+  const out = []
+  for (const d of list) {
+    const p = out.at(-1)
+    if (p && p[4] < 4 && p[0] !== p[1] && d[0] !== d[1]) { p[1] = d[1]; p[2] += d[2]; p[3] += d[3]; p[4]++ } else out.push([...d, 1])
+  }
+  return out
+}
+let hueAt = 0, slow = 9, drawing = 0, drawn = 0, settled = 0, ticks = 0, before = motion.pose()
 function frame(now) {
   requestAnimationFrame(frame)
   if (!scene) return
@@ -578,7 +737,7 @@ function frame(now) {
   if (engine.negative.glow) motion.setCeiling(lensHeight(state()) - .11)
   for (const key of keys) {
     [view[key], viewSpeed[key]] = settle(view[key], viewSpeed[key], viewGoal[key], viewRate, dt)
-    if (Math.abs(view[key] - viewGoal[key]) > 1e-4) animate = true
+    if (Math.abs(view[key] - viewGoal[key]) > 1e-4 * Math.min(1, view.distance)) animate = true
   }
   // The timer runs in real time, also through a slow frame or while the page
   // is hidden. Once the lamp is off, a long pause needs no catching up.
@@ -592,25 +751,51 @@ function frame(now) {
       run.sample(clock, state())
       if (clock >= run.end) stop()
     }
+    if (carrying()) {
+      if (drag?.kind === 'sheet') aimSheet()
+      const from = sheet.shape()
+      if (sheet.step()) animate = true
+      const rate = Number($('speed').value) * stepMS / 1000
+      // Equal shapes join into one longer step.
+      const last = dips.at(-1)
+      if (last && last[0] === last[1] && last[1] === from && sheet.shape() === from) { last[2] += rate / developSeconds; last[3] += rate }
+      else dips.push([from, sheet.shape(), rate / developSeconds, rate])
+      if (sheet.drowned) soaked += rate
+      else { soaked = 0; progress = Math.min(1, progress + rate / developSeconds) }
+    }
   }
   if (waiting) $('time').value = '−' + (Math.max(0, waiting.until - clock) / 1000).toFixed(1)
-  if (run) { pending.push(...run.take()); $('time').value = Math.max(0, (run.end - clock) / 1000).toFixed(2); $('info').textContent = `Exposed ${(total + run.seconds).toFixed(2)} s` }
+  if (run) { keep(); $('time').value = Math.max(0, (run.end - clock) / 1000).toFixed(2); $('info').textContent = `Exposed ${(total + run.seconds).toFixed(2)} s` }
   const sent = performance.now(), backlog = !busy && (pending.length > 0 || !engine.idle)
   if (!busy) integrate(!drag && !run && (!animate || stage !== 'bench'))
-  if (refilter && !run && !pending.length && !busy && engine.idle && inFlight < 2) filter()
+  // The filters are seen turning at half the resolution, then in full.
+  if (!busy && engine.negative.glow && inFlight < 2) {
+    const p = motion.pose(), turned = Math.max(Math.abs(p.warm - hue.warm), Math.abs(p.tint - hue.tint))
+    if (turned > 5e-4) { filter(true); hueAt = now }
+    else if (engine.negative.draft && now - hueAt > 150) filter()
+  }
   if (stage === 'wet' && !busy) {
-    if (engine.idle) progress = Math.min(1, progress + dt * Number($('speed').value) / developSeconds)
-    $('fill').value = progress
-    if (engine.idle || !blank) { engine.develop({ ...state(), progress }, false); blank = true }
+    if (engine.idle && dips.length) engine.soak(join(dips.splice(0)))
+    const stopping = sheet.drowned || sheet.lying && sheet.tray === 1
+    $('fill').value = stopping ? soaked / stopSeconds : progress
+    const phase = stopping ? 'Stop bath' : sheet.held || !sheet.lying ? 'Draining' : 'Developer'
+    if ($('phase').textContent !== phase) { $('phase').textContent = phase; refresh() }
+    if (engine.idle || !blank) {
+      const part = closeBy()
+      engine.develop(state(), false, part); sharp = !!part; blank = true
+    }
     // A long exposure with much movement takes a while to add up. Nothing can
     // appear before that, so do not let the sheet be fixed blank.
     const left = engine.left
     most = engine.idle ? 0 : Math.max(most, left)
-    if ($('primary').disabled !== !engine.idle) $('primary').disabled = !engine.idle
-    const text = engine.idle ? 'Stop when the shadows look right' : `Adding up the exposure, ${Math.floor(100 * (1 - left / most))}%`
+    const locked = !engine.idle || sheet.tray === 1 && !sheet.held
+    if ($('primary').disabled !== locked) $('primary').disabled = locked
+    const text = !engine.idle ? `Adding up the exposure, ${Math.floor(100 * (1 - left / most))}%`
+      : sheet.held ? 'Lower it into the stop bath with the wheel, or let go. Whatever goes under first stops first'
+      : stopping ? 'The acid stops the developer' : progress < 1 ? 'Drag the sheet into the stop bath when the shadows look right, or press Stop' : 'Fully developed. Drag the sheet into the stop bath, or press Stop'
     if ($('hint').textContent !== text) $('hint').textContent = text
     animate = true
-    if (progress >= 1) finish()
+    if (soaked >= stopSeconds) finish()
   } else if (stage === 'fixed' && fixing < 1) {
     fixing = Math.min(1, fixing + dt / fixSeconds); $('fill').value = fixing; animate = true
     if (fixing === 1) refresh()
@@ -645,8 +830,9 @@ async function main() {
   engine.device.addEventListener('uncapturederror', e => console.error(e.error.message))
   new ResizeObserver(resize).observe(bench); resize()
   const s = createScene(engine, canvas)
+  connect(engine.device)
   await Promise.all([s.ready, engine.ready]); scene = s
-  await load({ name: 'Lake at first light', read: () => sample(engine.device) })
+  await load([{ name: 'Lake at first light', sample: true, read: () => sample(engine.device) }])
 }
 requestAnimationFrame(frame)
 refresh()

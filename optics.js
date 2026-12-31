@@ -73,6 +73,7 @@ struct Pose {
   pivot: vec4f,   // edge or corner lifted by the tilt; z: whether the sheet is bent
   edges: vec4f,
   goalCorners: vec4f, goalEdges: vec4f,
+  goalLens: vec4f, // the optics also move; pivot.w is their gain at the end
 }
 struct Frame { pose: Pose, tools: array<Tool,${toolSlots}> }
 fn box2(p: vec2f, h: vec2f, r: f32) -> f32 { let q = abs(p)-h+r; return length(max(q,vec2f(0)))+min(0.0,max(q.x,q.y))-r; }
@@ -121,6 +122,10 @@ fn visible(p: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Pose>, 
 }
 // As above for a point which itself moves from p to e with the paper.
 fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Pose>, skip: i32, beam: bool) -> f32 {
+  return visibleBetween(p,e,lamp,size,lamp,size,grain,skip,beam);
+}
+// And for a lens which moves, or opens, from 'lamp' to 'then'.
+fn visibleBetween(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenSize: f32, grain: f32, skip: i32, beam: bool) -> f32 {
   var light = 1.0;
   for (var i=0; i<${toolSlots}; i++) {
     if (i == skip) { continue; }
@@ -131,10 +136,10 @@ fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<f
     // layer through the middle is enough.
     for (var side=0; side<select(1,2,beam); side++) {
       let rise = select(.5,f32(side),beam)*t.b.z;
-      let h0 = (t.a.z+rise-p.z)/(lamp.z-p.z); let h1 = (t.c.z+rise-e.z)/(lamp.z-e.z);
+      let h0 = (t.a.z+rise-p.z)/(lamp.z-p.z); let h1 = (t.c.z+rise-e.z)/(then.z-e.z);
       if (h0 < 1e-5 && h1 < 1e-5) { continue; }
-      let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(lamp.xy-e.xy)*h1-t.c.xy;
-      let radius = max(grain,size*.5*(max(h0,0.0)+max(h1,0.0)));
+      let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(then.xy-e.xy)*h1-t.c.xy;
+      let radius = max(grain,.5*(size*max(h0,0.0)+thenSize*max(h1,0.0)));
       let reach = t.d.w*max(t.a.w,t.c.w)+radius+distance(q0,q1);
       if (min(dot(q0,q0),dot(q1,q1)) > reach*reach) { continue; }
       let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x)/t.a.w;
@@ -168,14 +173,19 @@ fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Pose>) -> Ray {
   let onEasel = p.xy*l.x/drop;
   let uv = onEasel*vec2f(1.0,aspect)/l.y+.5;
   // A cone from the aperture converges at the focal plane.
-  let radius = l.w*abs(p.z-l.z)/max(.05,l.x-l.z)*l.x/drop/l.y;
+  // Diffraction widens every point: 0.42 × 550 nm × the working f-number, here
+  // as a disc of the same deviation.
+  let cone = l.w*abs(p.z-l.z)/max(.05,l.x-l.z)*l.x/drop/l.y;
+  let wave = .42*2.2e-6*l.x/max(1e-5,l.w)/l.y;
+  let radius = sqrt(cone*cone+wave*wave);
   let toward = vec3f(-p.xy,drop); let d2 = dot(toward,toward); let cosine = toward.z/sqrt(d2);
   let facing = max(0.0,dot(normal,toward)/sqrt(d2));
   // Inverse square and the aperture's own foreshortening.
   return Ray(uv,radius,(*f).light.x*facing*cosine*l.x*l.x/d2);
 }
 fn atEnd(f: Pose) -> Pose {
-  var g = f; g.pose = f.goal; g.corners = f.goalCorners; g.edges = f.goalEdges; return g;
+  var g = f; g.pose = f.goal; g.corners = f.goalCorners; g.edges = f.goalEdges;
+  g.lens = f.goalLens; g.light.x = f.pivot.w; return g;
 }
 fn paperNormal(uv: vec2f, aspect: f32, f: ptr<function,Pose>) -> vec3f {
   if ((*f).pivot.z == 0.0) { return vec3f(0,0,1); }
@@ -219,7 +229,7 @@ export function enlarger(frameMM, zoom, focus, fnumber) {
     gain: (8 / fnumber) ** 2 * reference ** 2,
   }
 }
-export const poseFloats = 36
+export const poseFloats = 40
 export const frameFloats = poseFloats + toolSlots * 16
 
 // Does a tool's oriented outline box overlap a centred w × h half-size rectangle?

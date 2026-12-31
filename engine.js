@@ -4,7 +4,9 @@ import { count, wavelengths } from './spectra.js'
 import { between, Joiner } from './timeline.js'
 import { createKit, mipCount, openDevice } from './gpu.js'
 import { createNegative, formats } from './negative.js'
-import { isFlat } from './geometry.js'
+import { deform, isFlat } from './geometry.js'
+import { bathWGSL } from './bath.js'
+import { cloudArea, cloudSigma, dyeBands, grainOf, printNoise, silverArea, silverSigma, trace } from './grain.js'
 import { enlarger, frameFloats, inBeam, opticsWGSL, poseFloats, shapes } from './optics.js'
 
 const capacity = 16
@@ -80,37 +82,84 @@ const movingCode = head + latentBindings + /* wgsl */`
     let a = image(p.xyz,n,aspect,&f); let b = image(q.xyz,n,aspect,&g);
     let low = min(a.uv,b.uv); let high = max(a.uv,b.uv); let pad = max(a.radius,b.radius)*vec2f(1,aspect)+.002;
     if (any(high < -pad) || any(low > 1.0+pad)) { continue; }
-    let path = (b.uv-a.uv)*size; let blur = .5*(a.radius+b.radius)*size.x;
-    let taps = clamp(i32(length(path)/1.6+blur*1.5)+1,1,16);
+    let path = (b.uv-a.uv)*size; let blur = max(a.radius,b.radius)*size.x;
+    // Out of focus, one ring of samples no longer hides the pattern.
+    let taps = clamp(i32(length(path)/1.6+blur*blur*2.0+blur*3.0)+1,1,select(16,72,blur > 1.6));
     let gap = max(length(path)/f32(taps)*.8,blur*sqrt(PI/f32(taps))*.8);
     let lod = log2(max(1.0/f.lens.y,gap));
-    var light = vec4f(0);
+    // Signed, so that a focus pull passes through the sharp picture.
+    let ra = a.radius*sign(p.z-f.lens.z+1e-9); let rb = b.radius*sign(q.z-g.lens.z+1e-9);
+    var light = vec4f(0); var weight = 0.0;
     for (var j=0; j<taps; j++) {
       let t = (f32(j)+.5)/f32(taps); let turn = f32(j)*2.39996+f32(i)*1.94;
-      let r = sqrt(fract(f32(j)*.61803+f32(i)*.38197+.5))*mix(a.radius,b.radius,t)*vec2f(1,aspect);
-      light += textureSampleLevel(negative,smp,mix(a.uv,b.uv,t)+vec2f(cos(turn),sin(turn))*r,lod);
+      let s = fract(f32(j)*.61803+f32(i)*.38197+.5); let r = sqrt(s)*mix(ra,rb,t)*vec2f(1,aspect);
+      let w = 1.0-.55*smoothstep(.62,1.0,s); weight += w;
+      light += w*textureSampleLevel(negative,smp,mix(a.uv,b.uv,t)+vec2f(cos(turn),sin(turn))*r,lod);
     }
-    let open = visibleAlong(p.xyz,q.xyz,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,&f,-1,true);
-    total += light/f32(taps)*.5*(a.gain+b.gain)*open*f.light.y;
+    let open = visibleBetween(p.xyz,q.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,g.lens.x),g.lens.w,.6/size.x,-1,true);
+    total += light/weight*.5*(a.gain+b.gain)*open*f.light.y;
   }
   deposit(id.y*dim.x+id.x,total,batch.frames[0].pose.light.w);
 }`
 
+// Every spot of the sheet keeps its own development time for each of the three
+// layers, and how long it has been in acid. Stop bath soaks down through the
+// layers in one to two seconds, and goes on working in a sheet lifted out again.
+const cells = 512, dips = 24
+const soakCode = bathWGSL + /* wgsl */`
+struct Dip { a: Carry, b: Carry, time: vec4f } // time: development 0 to 1, seconds
+struct Dips { info: vec4f, list: array<Dip,${dips}> } // number, columns, rows, seed
+@group(0) @binding(0) var<storage,read> dips: Dips;
+@group(0) @binding(1) var<storage,read_write> bath: array<vec4f>;
+fn mixed(a: Carry, b: Carry, t: f32) -> Carry { return Carry(mix(a.at,b.at,t),mix(a.hold,b.hold,t),mix(a.tray,b.tray,t)); }
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  let size = vec2u(dips.info.yz);
+  if (any(id.xy >= size)) { return; }
+  let uv = vec2f(id.xy)/(dips.info.yz-1.0); let k = id.y*size.x+id.x; var now = bath[k];
+  for (var i=0u; i<u32(dips.info.x); i++) {
+    let d = dips.list[i];
+    for (var j=0; j<4; j++) {
+      let c = mixed(d.a,d.b,(f32(j)+.5)/4.0); let p = carried(uv,c)[0];
+      let half = vec2f(.5,.5/c.tray.w)+${.085}; let q = abs(p.xy-vec2f(c.tray.z,0));
+      // The surface is never quite still while a sheet goes in.
+      let wave = .0022*sin(p.x*23.0+p.y*9.0+dips.info.w)+.0016*sin(p.y*41.0-p.x*13.0+dips.info.w*1.7);
+      if (all(q < half) && p.z < wave) { now.w += d.time.y*.25; }
+      else if (now.w > 0.0) { now.w += d.time.y*.0875; }
+      now += vec4f(d.time.x*.25*exp(-pow(vec3f(now.w)/vec3f(1.0,1.3,1.6),vec3f(2.0))),0);
+    }
+  }
+  bath[k] = now;
+}`
+
 // Kinetics and chemistry, then a spectral view of the dyes on the paper base.
 const developCode = /* wgsl */`
+const AREA = array<f32,3>(${cloudArea.map(v => v.toFixed(4)).join(',')});
 @group(0) @binding(0) var<storage,read> latentRG: array<vec2f>;
 @group(0) @binding(1) var<storage,read> latentB: array<f32>;
 @group(0) @binding(2) var<storage,read> curves: array<vec4f>;
 @group(0) @binding(3) var<storage,read> bands: array<vec4f>;
 @group(0) @binding(4) var dest: texture_storage_2d<rgba16float,write>;
-@group(0) @binding(5) var<uniform> k: array<vec4f,3>; // width height progress colour | grade reversal seed range0 | range1 size viewgain step
+@group(0) @binding(5) var<storage,read> bath: array<vec4f>;
+@group(0) @binding(6) var<uniform> k: array<vec4f,4>; // width height columns colour | grade reversal seed range0 | range1 size viewgain step | first column, row
+fn timeAt(uv: vec2f) -> vec3f {
+  let n = vec2u(u32(k[0].z),arrayLength(&bath)/u32(k[0].z)); let p = saturate(uv)*(vec2f(n)-1.0);
+  let i = min(vec2u(p),n-2u); let f = p-vec2f(i); let at = i.y*n.x+i.x;
+  return mix(mix(bath[at],bath[at+1u],f.x),mix(bath[at+n.x],bath[at+n.x+1u],f.x),f.y).xyz;
+}
 fn hash(p: vec2f) -> f32 { return fract(sin(dot(p,vec2f(127.1,311.7)))*43758.5453); }
+fn bells(q: vec2u, layer: u32) -> vec4f {
+  var v = vec4u(q,layer,0x9e3779b9u)*1664525u+1013904223u;
+  v.x += v.y*v.w; v.y += v.z*v.x; v.z += v.x*v.y; v.w += v.y*v.z; v ^= v>>vec4u(16u);
+  v.x += v.y*v.w; v.y += v.z*v.x; v.z += v.x*v.y; v.w += v.y*v.z;
+  let u = (vec4f(v>>vec4u(8u))+.5)/16777216.0; let r = sqrt(-2.0*log(u.xz)); let a = 6.2831853*u.yw;
+  return vec4f(r.x*cos(a.x),r.x*sin(a.x),r.y*cos(a.y),r.y*sin(a.y));
+}
 fn cloud(p: vec2f) -> f32 {
   let i = floor(p); let f = fract(p); let u = f*f*(3.0-2.0*f);
   return mix(mix(hash(i),hash(i+vec2f(1,0)),u.x),mix(hash(i+vec2f(0,1)),hash(i+vec2f(1,1)),u.x),u.y);
 }
-@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
-  let size = textureDimensions(dest);
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) at: vec3u) {
+  let id = at+vec3u(vec2u(k[3].xy),0); let size = textureDimensions(dest);
   if (any(id.xy >= size)) { return; }
   let full = vec2u(k[0].xy); let step = u32(k[2].w);
   var dose = vec3f(0); var n = 0.0;
@@ -124,8 +173,11 @@ fn cloud(p: vec2f) -> f32 {
   // development completes, and stays in the print if you stop early.
   let s = k[1].z;
   let stir = (cloud(uv*3.1+s)+.5*cloud(uv*7.3-s)+.25*cloud(uv*17.0+s*2.0))/1.75-.5;
-  let time = k[0].z;
+  let time = timeAt((vec2f(id.xy)+.5)/vec2f(size));
   let colour = k[0].w > .5;
+  // Grain of the paper itself: the number of its crystals in one pixel. See
+  // grain.js, which goes on from here under the magnifier.
+  let own = bells(id.xy,u32(s*65536.0))*f32(full.x)/250000.0/f32(step);
   let h = dose/6.0; // relative to the reference grey exposure
   if (!colour) {
     let contrast = 1.7+.6*k[1].x;
@@ -133,9 +185,9 @@ fn cloud(p: vec2f) -> f32 {
     let x = 4.34*pow(max(h.x,1e-6),contrast);
     let full_density = -log(.008+.94/(1.0+x))/2.302585;
     let start = .045+.2/(1.0+1.6*h.x)-stir*.05;
-    let t = saturate((time-start)/(1.0-start));
+    let t = saturate((time.x-start)/(1.0-start));
     let d = (full_density-.0232)*(1.0-exp(-3.7*t))/(1.0-exp(-3.7))+.0232;
-    let r = pow(10.0,-d);
+    let r = pow(10.0,-max(0.0,d+own.x*.4343*sqrt(d*1.1513*${silverArea.toFixed(5)})));
     // Warm fibre base, slightly cool silver blacks.
     let tint = mix(vec3f(.975,.995,1.03),vec3f(1.0,.985,.945),smoothstep(.02,.75,r));
     textureStore(dest,id.xy,vec4f(r*tint,r)); return;
@@ -148,8 +200,10 @@ fn cloud(p: vec2f) -> f32 {
     // Developer soaks down through the cyan, magenta, then yellow layers.
     // Reversal paper builds its dye where no light fell.
     let start = .04+.17/(1.0+1.4*select(h[c],d,k[1].y>.5))+f32(c)*.022-stir*.05;
-    let t = saturate((time-start)/(1.0-start));
+    let t = saturate((time[c]-start)/(1.0-start));
     density[c] = d*(1.0-exp(-3.7*t))/(1.0-exp(-3.7));
+    let l = density[c]*1.1513;
+    density[c] = max(0.0,density[c]+own[c]*.4343*sqrt(l*AREA[c]*max(0.0,1.0-l/2.65)));
   }
   var rgb = vec3f(0); var safe = 0.0;
   for (var i=0u; i<${count}u; i++) {
@@ -181,19 +235,34 @@ const exportCode = /* wgsl */`
 
 // On an upright sheet the width is the short side of the frame.
 const enlargerOf = s => enlarger(formats[s.format].width * Math.min(1, s.aspect ?? 1), s.zoom, s.focus, s.aperture)
+// The colour pad in CC units of [cyan, magenta, yellow]. Toward warm removes
+// yellow light filtration, as at a colour head.
+export const headOffset = s => [0, -40 * (s.tint ?? 0), -40 * (s.warm ?? 0)]
+// For a point of the sheet: its place on the film, how far the lens spreads a
+// point there (deviation², µm on the film), and the light. As image() in optics.js.
+export function filmSpot(s, film) {
+  const e = enlargerOf(s), c = Math.cos(s.angle), n = Math.sin(s.angle), aspect = s.aspect, cloud = s.color ? cloudSigma : silverSigma
+  return (u, v) => {
+    const [a, b, z] = deform(u, v, aspect, s.bend), x = a - .5, y = (b - .5) / aspect, px = s.x + c * x - n * y, py = s.y + n * x + c * y
+    const drop = e.height - z, k = e.height / drop / s.zoom
+    const cone = e.aperture * Math.abs(z - e.focalPlane) / Math.max(.05, e.height - e.focalPlane) * k, wave = .42 * 2.2e-6 * e.height / e.aperture / s.zoom
+    return [(px * k + .5) * film.width, (py * k * aspect + .5) * film.height, cloud ** 2 + (cone * cone + wave * wave) * (film.width / 2) ** 2, e.gain * (e.height / drop) ** 2]
+  }
+}
 export const lensHeight = s => enlargerOf(s).height
 
 // Pack a timeline state into the shared Frame layout.
 export function packFrame(s, end = s, seconds = 0) {
   const f = new Float32Array(frameFloats)
-  const e = enlargerOf(s)
+  const e = enlargerOf(s), z = end === s ? e : enlargerOf(end)
   const a = s.bend, b = end.bend
   f.set([s.x, s.y, s.angle, a[8], ...a.slice(0, 4), e.height, s.zoom, e.focalPlane, e.aperture, e.gain, seconds, 0, Number(!!s.color),
-    end.x, end.y, end.angle, b[8], b[9], b[10], Number(!isFlat(a) || !isFlat(b)), 0, ...a.slice(4, 8), ...b.slice(0, 8)])
+    end.x, end.y, end.angle, b[8], b[9], b[10], Number(!isFlat(a) || !isFlat(b)), z.gain, ...a.slice(4, 8), ...b.slice(0, 8),
+    z.height, end.zoom, z.focalPlane, z.aperture])
   s.tools?.forEach((t, i) => {
     if (!t) return
     const u = end.tools?.[i] ?? t, o = poseFloats + i * 16, shape = shapes[i] ?? shapes[0]
-    const lit = inBeam(t, shape, e, s.zoom, s.aspect ?? 1.5) || (u !== t && inBeam(u, shape, e, s.zoom, s.aspect ?? 1.5))
+    const lit = inBeam(t, shape, e, s.zoom, s.aspect ?? 1.5) || ((u !== t || z !== e) && inBeam(u, shape, z, end.zoom, s.aspect ?? 1.5))
     f.set([t.x, t.y, t.z, t.scale, Math.cos(t.angle), Math.sin(t.angle), shape.thick / 250, shape.kind,
       u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach], o)
   })
@@ -203,8 +272,8 @@ export async function createEngine() {
   const device = await openDevice()
   const kit = createKit(device)
   const negative = createNegative(kit)
-  let width = 0, height = 0, latentRG, latentB, print, proof, shade, printCurves, printBands, seed = 1
-  let jobs = [], joiner = null
+  let width = 0, height = 0, latentRG, latentB, print, proof, shade, bath, printCurves, printBands, seed = 1
+  let jobs = [], joiner = null, group = null, lit = null
   let queue = [], moving = false, open = null, cell = 1, stockKey = '', format = '', filtration = { pack: [0, 0, 0], filed: false }
   const frames = device.createBuffer({ size: 16 + capacity * frameFloats * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
 
@@ -229,24 +298,29 @@ export async function createEngine() {
     printBands = kit.buffer(bands)
   }
 
+  const rowsOf = () => Math.max(2, Math.ceil(cells * height / width))
   function allocate() {
-    for (const r of [latentRG, latentB, print, proof, shade]) r?.destroy()
+    for (const r of [latentRG, latentB, print, proof, shade, bath]) r?.destroy()
     const usage = GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC
     latentRG = device.createBuffer({ size: width * height * 8, usage })
     latentB = device.createBuffer({ size: width * height * 4, usage })
     shade = device.createBuffer({ size: (width + 1) * (height + 1) * 4, usage })
+    bath = device.createBuffer({ size: cells * rowsOf() * 16, usage })
     print = kit.texture(width, height, { label: 'Finished print', mips: mipCount(width, height), usage: GPUTextureUsage.COPY_SRC })
     proof = kit.texture(Math.ceil(width / 3), Math.ceil(height / 3), { label: 'Print in the tray' })
   }
 
-  // With `keep` the sheet and the light it has already seen stay.
-  async function load(source, size, options, keep = false) {
+  // With `keep` the sheet and the light it has already seen stay. With `more`
+  // other photographs follow on this film, so it is not developed yet.
+  async function load(source, size, options, { keep = false, more = false } = {}) {
     if (keep) { await settled(); size = { width, height } }
+    else jobs = []
     await setStocks(options.film, options.paper)
     await negative.load(source, size.width, size.height, options.tone)
     if (width !== size.width || height !== size.height) { width = size.width; height = size.height; allocate() }
     format = options.format
-    await negative.develop(format)
+    if (!more) await negative.develop(format, options.share)
+    lit = null
     if (!keep) clear()
   }
   // Finish the exposure through the old negative before it changes, in small
@@ -259,10 +333,11 @@ export async function createEngine() {
     await settled()
     await setStocks(options.film, options.paper)
     format = options.format
-    await negative.develop(format)
+    await negative.develop(format, options.share)
+    lit = null
   }
   // offset: CC units added to the neutral pack, [cyan, magenta, yellow].
-  function filter(offset = [0, 0, 0], filed = false) {
+  function mixture(offset, filed) {
     const pack = negative.stocks.pack.map((v, i) => v + offset[i])
     // A head cannot remove filtration it does not have. Add it to the others.
     const low = Math.min(0, ...pack)
@@ -272,41 +347,52 @@ export async function createEngine() {
     const light = p => paperExposure(film, paper, card, headTransmission(p))
     const next = pack.map(v => v - low), now = light(next), then = light(negative.stocks.pack)
     const level = Math.exp([.25, .65, .1].reduce((t, w, i) => t - w * Math.log(now[i] / then[i]), 0))
-    filtration = { pack: next, filed, level }
-    commit(); work()
-    negative.project(filtration)
+    return { pack: next, filed, level }
+  }
+  // Turn the filters for the eye. The paper gets the same light in its turn,
+  // when the integral reaches this moment.
+  function filter(state = {}, filed = false, draft = false) {
+    if (filed !== filtration.filed) { commit(); lit = null }
+    filtration = mixture(headOffset(state), filed)
+    negative.show(filtration, draft)
     return filtration.pack
   }
 
   function clear() {
-    jobs = []; joiner = null; queue = []; moving = false; open = null; seed = Math.random() * 40
+    jobs = []; joiner = group = lit = null; queue = []; moving = false; open = null; seed = Math.random() * 40
     if (!latentRG) return
     const encoder = device.createCommandEncoder()
-    encoder.clearBuffer(latentRG); encoder.clearBuffer(latentB); encoder.clearBuffer(shade)
+    encoder.clearBuffer(latentRG); encoder.clearBuffer(latentB); encoder.clearBuffer(shade); encoder.clearBuffer(bath)
     device.queue.submit([encoder.finish()])
   }
   // The integral is cut into short slices which run between frames, so light
   // and hands stay fluid however much there is to compute. Costs are typical
   // milliseconds for one time step over the whole sheet.
   const cost = { 'Shade': .17, 'Shade finely': 2.7, 'Expose moving paper': 12, 'Expose paper': 12 }
+  let heavy = 1
   function job(label, code, resources, w, h, list, after) {
     const data = new Float32Array(4 + list.length * frameFloats)
     new Uint32Array(data.buffer, 0, 4).set([list.length, cell, 0, 0])
     list.forEach((f, i) => data.set(f, 4 + i * frameFloats))
     const rows = Math.ceil(h / 8)
-    jobs.push({ label, code, resources, w, rows, data, after, row: 0, each: cost[label] * list.length / rows })
+    jobs.push({ label, code, resources, w, rows, data, after, row: 0, each: cost[label] * (label === 'Expose moving paper' ? heavy : 1) * list.length / rows })
   }
   // Run up to about `ms` of the backlog, in order.
   function work(ms = Infinity) {
     while (jobs.length && ms > 0) {
       const j = jobs[0], n = Math.min(j.rows - j.row, Math.max(1, Math.floor(ms / j.each)))
-      new Uint32Array(j.data.buffer, 8, 1)[0] = j.row * 8
-      device.queue.writeBuffer(frames, 0, j.data)
       const encoder = device.createCommandEncoder()
-      kit.compute(encoder, j.label, j.code, j.resources, j.w, n * 8)
+      let used = []
+      if (j.filter) used = negative.project(encoder, j.filter, j.row * 8, n * 8, j.row + n >= j.rows)
+      else {
+        new Uint32Array(j.data.buffer, 8, 1)[0] = j.row * 8
+        device.queue.writeBuffer(frames, 0, j.data)
+        kit.compute(encoder, j.label, j.code, j.resources, j.w, n * 8)
+      }
       j.row += n; ms -= n * j.each
       if (j.row >= j.rows) { j.after?.(encoder); jobs.shift() }
       device.queue.submit([encoder.finish()])
+      if (used.length) device.queue.onSubmittedWorkDone().then(() => used.forEach(b => b.destroy()))
     }
   }
   // Turn queued time steps into work for the GPU.
@@ -318,11 +404,14 @@ export async function createEngine() {
       job(cell > 1 ? 'Shade' : 'Shade finely', shadeCode, [frames, negative.light, shade], Math.ceil(width / cell) + n, Math.ceil(height / cell) + n, queue)
       open = queue[0]
     }
-    queue = []; moving = false
+    queue = []; moving = false; heavy = 1
   }
   // Multiply the collected light time by the image and add it to the sheet.
   function commit() {
-    joiner?.flush().forEach(s => integrate(...s))
+    joiner?.flush().forEach(s => colour(...s))
+    gather(); close()
+  }
+  function close() {
     flush()
     if (!open) return
     job('Expose paper', settleCode, [frames, negative.light, kit.linear, latentRG, latentB, shade], width, height, [open], encoder => encoder.clearBuffer(shade))
@@ -332,13 +421,47 @@ export async function createEngine() {
   function expose(a, b, seconds) {
     if (!(seconds > 0)) return
     joiner ??= new Joiner(.3 / Math.max(width, height))
-    joiner.push([a, b, seconds]).forEach(s => integrate(...s))
+    joiner.push([a, b, seconds]).forEach(s => colour(...s))
+  }
+  // Every step needs the picture as the filters coloured it at that time. While
+  // they turn, steps within 4 CC share one picture made with their mean. That
+  // is exact to about .001 stop wherever nothing else moves.
+  function colour(a, b, seconds) {
+    const p = headOffset(a), q = headOffset(b), span = Math.max(...q.map((v, i) => Math.abs(v - p[i])))
+    if (!b.color || span < .01) { gather(); aim(b.color ? q : lit ?? q); integrate(a, b, seconds); return }
+    const parts = Math.ceil(span / 3.9)
+    for (let i = 0; i < parts; i++) share(between(a, b, i / parts), i + 1 === parts ? b : between(a, b, (i + 1) / parts), seconds / parts)
+  }
+  function share(a, b, seconds) {
+    const ends = [headOffset(a), headOffset(b), ...(group ? [group.low, group.high] : [])]
+    const low = ends[0].map((_, i) => Math.min(...ends.map(e => e[i]))), high = ends[0].map((_, i) => Math.max(...ends.map(e => e[i])))
+    if (group && (group.list.length > 63 || high.some((v, i) => v - low[i] > 4))) { gather(); share(a, b, seconds); return }
+    group ??= { sum: [0, 0, 0], time: 0, list: [] }
+    group.low = low; group.high = high; group.time += seconds
+    group.sum = group.sum.map((v, i) => v + (ends[0][i] + ends[1][i]) / 2 * seconds)
+    group.list.push([a, b, seconds])
+  }
+  function gather() {
+    if (!group) return
+    const { sum, time, list } = group
+    group = null
+    aim(sum.map(v => v / time)); list.forEach(s => integrate(...s))
+  }
+  function aim(offset) {
+    if (lit && offset.every((v, i) => Math.abs(v - lit[i]) < .05)) return
+    close(); lit = offset; negative.ready()
+    const rows = Math.ceil(height / 8)
+    jobs.push({ filter: mixture(offset, filtration.filed), rows, row: 0, each: 13 / rows })
   }
   function integrate(a, b, seconds) {
     a = { ...a, aspect: width / height }; b = { ...b, aspect: width / height }
     const travel = (Math.hypot(b.x - a.x, b.y - a.y) + Math.abs(b.angle - a.angle) * .7
       + a.bend.reduce((t, v, i) => t + (i < 9 ? Math.abs(b.bend[i] - v) * (i < 8 ? .9 : .3) : 0), 0)) * Math.max(width, height)
-    const lens = lensHeight(a)
+    const from = enlargerOf(a), then = enlargerOf(b), lens = Math.min(from.height, then.height)
+    // How far the optics carry and blur a point at the corner of the picture.
+    const spot = e => e.aperture * e.focalPlane / (e.height - e.focalPlane)
+    const optics = (Math.abs(b.zoom / a.zoom - 1) * .5 * Math.hypot(1, 1 / a.aspect) + Math.abs(spot(then) - spot(from)) * 24) * Math.max(width, height)
+    const fade = Math.abs(Math.log(then.gain / from.gain))
     let sweep = 0
     a.tools?.forEach((t, i) => {
       const u = b.tools?.[i], reach = shapes[i]?.reach
@@ -348,23 +471,25 @@ export async function createEngine() {
       sweep = Math.max(sweep, spread * (Math.hypot(u.x - t.x, u.y - t.y) + Math.abs(u.angle - t.angle) * reach * Math.max(t.scale, u.scale)
         + Math.abs(u.z - t.z) * .5 * spread + Math.abs(u.scale - t.scale) * reach))
     })
-    const paper = travel > .01
+    const paper = travel > .01 || optics > .001 || fade > 1e-6
     // Moving paper: sixteen samples span at most 24 pixels. Tools: a straight
     // sweep is exact, so only the curve of the path limits the step.
-    const steps = Math.max(1, Math.min(200, Math.ceil(Math.max(travel / 24, sweep / .012))))
+    const steps = Math.max(1, Math.min(200, Math.ceil(Math.max((travel + optics) / 24, sweep / .012, fade / .1))))
     for (let j = 0; j < steps; j++) {
-      const from = between(a, b, j / steps), to = j + 1 === steps ? b : between(a, b, (j + 1) / steps)
-      const f = packFrame(from, to, seconds / steps)
+      const p = between(a, b, j / steps), q = j + 1 === steps ? b : between(a, b, (j + 1) / steps)
+      const f = packFrame(p, q, seconds / steps)
       const lit = [...Array(8).keys()].filter(i => f[poseFloats + i * 16 + 7] && f[poseFloats + i * 16 + 14])
       if (paper) {
-        if (!moving) { commit(); moving = true }
+        if (!moving) { close(); moving = true }
         queue.push(f)
+        const soft = Math.max(Math.abs(spot(from)), Math.abs(spot(then))) * width
+        if (soft > 1.6) heavy = Math.max(heavy, Math.min(72, soft * soft * 2 + soft * 3) / 16)
       } else {
         // Shadows from tools well above the sheet are far softer than 4 pixels.
         const soft = lit.every(i => f[poseFloats + i * 16 + 2] / f[8] * f[11] * width > 9 && f[poseFloats + i * 16 + 10] / f[8] * f[11] * width > 9)
           && !f[22]
         const size = soft ? coarse : 1
-        if (moving || size !== cell || (open ?? queue[0]) && !same(open ?? queue[0], f)) { moving ? flush() : commit(); cell = size }
+        if (moving || size !== cell || (open ?? queue[0]) && !same(open ?? queue[0], f)) { moving ? flush() : close(); cell = size }
         const prev = queue.at(-1)
         // Nothing moves in the light: lengthen the previous step.
         if (prev && !moves(prev, lit) && !moves(f, lit) && prev.subarray(poseFloats).every((v, i) => v === f[poseFloats + i] || !lit.includes(i >> 4) && !prev[poseFloats + (i & ~15) + 14])) { prev[13] += f[13]; continue }
@@ -376,17 +501,45 @@ export async function createEngine() {
   const same = (a, b) => a.subarray(0, 28).every((v, i) => v === b[i] || i === 13 || i === 14)
   const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * 16; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] })
 
-  function develop(state, full) {
+  // The sheet in its trays: a list of [from, to, development, seconds], where
+  // from and to are shapes of bath.js.
+  const dipping = device.createBuffer({ size: 16 + dips * 112, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+  function soak(list) {
+    for (let n = 0; n < list.length; n += dips) {
+      const part = list.slice(n, n + dips), data = new Float32Array(4 + part.length * 28)
+      data.set([part.length, cells, rowsOf(), seed + n])
+      part.forEach(([a, b, time, seconds], i) => data.set([...a, ...b, time, seconds, 0, 0], 4 + i * 28))
+      device.queue.writeBuffer(dipping, 0, data)
+      const encoder = device.createCommandEncoder()
+      kit.compute(encoder, 'Soak', soakCode, [dipping, bath], cells, rowsOf())
+      device.queue.submit([encoder.finish()])
+    }
+  }
+  // full: the finished print. part: only a piece of it, as [x0, y0, x1, y1] from
+  // 0 to 1, for a close look at a sheet still in the developer.
+  function develop(state, full, part) {
     if (full) { commit(); work() }
-    const dest = full ? print : proof
+    const fine = full || !!part, dest = fine ? print : proof
     const p = negative.stocks.paper
-    const u = kit.uniform([width, height, state.progress, Number(!!state.color), state.grade, Number(p.reversal), seed, p.range[0], p.range[1], p.size, p.gain, full ? 1 : 3])
+    const from = part ? [Math.floor(part[0] * width / 8) * 8, Math.floor(part[1] * height / 8) * 8] : [0, 0]
+    const size = part ? [Math.ceil(part[2] * width) - from[0], Math.ceil(part[3] * height) - from[1]] : [dest.width, dest.height]
+    const u = kit.uniform([width, height, cells, Number(!!state.color), state.grade, Number(p.reversal), seed, p.range[0], p.range[1], p.size, p.gain, fine ? 1 : 3, ...from, 0, 0])
     const encoder = device.createCommandEncoder()
-    kit.compute(encoder, 'Develop print', developCode, [latentRG, latentB, printCurves, printBands, full ? kit.level(print, 0) : proof, u], dest.width, dest.height)
+    kit.compute(encoder, 'Develop print', developCode, [latentRG, latentB, printCurves, printBands, fine ? kit.level(print, 0) : proof, bath, u], ...size)
     if (full) kit.buildMips(encoder, print)
     device.queue.submit([encoder.finish()])
     device.queue.onSubmittedWorkDone().then(() => u.destroy())
   }
+
+  // What a magnifier finds on this print. See grain.js.
+  let noise = { key: '' }
+  function grain(traces, state) {
+    const stocks = negative.stocks, key = [stockKey, state.color, state.grade, stocks.pack.map(v => v.toFixed(1))].join('/')
+    if (key !== noise.key) noise = { key, table: printNoise(stocks, state), dyes: dyeBands(stocks.paper, state.color) }
+    return grainOf(traces, { micron: negative.look().micron, pitch: 250000 / width, table: noise.table, dyes: noise.dyes, color: state.color, seed: Math.floor(seed * 4096) })
+  }
+  // Note where on the film the light for each part of the sheet comes from.
+  const note = (t, s, seconds) => trace(t, seconds, filmSpot(s, negative.look()))
 
   let exporter
   async function exportPNG() {
@@ -404,11 +557,14 @@ export async function createEngine() {
     device.queue.submit([encoder.finish()])
     try { return await canvas.convertToBlob({ type: 'image/png' }) } finally { context.unconfigure() }
   }
-  const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode]])
-  return { ready, device, kit, load, restock, filter, clear, expose, commit, work, develop, exportPNG, negative,
+  const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode], ['Soak', soakCode]])
+  // Another photograph on the film in the enlarger. It shows after the film has
+  // been developed again with restock().
+  const add = (source, tone) => negative.load(source, 0, 0, tone, true)
+  return { ready, device, kit, load, add, restock, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
     // Milliseconds of typical GPU time still to go.
-    get left() { return jobs.reduce((t, j) => t + (j.rows - j.row) * j.each, 0) + queue.length * 12 + (open ? 12 : 0) },
-    get idle() { return !jobs.length && !queue.length && !open && !joiner?.list.length },
+    get left() { return jobs.reduce((t, j) => t + (j.rows - j.row) * j.each, 0) + (queue.length + (group?.list.length ?? 0)) * 12 + (open ? 12 : 0) },
+    get idle() { return !jobs.length && !queue.length && !open && !group && !joiner?.list.length },
     get print() { return print }, get proof() { return proof }, get width() { return width }, get height() { return height },
     get aspect() { return width / height }, get pack() { return filtration.pack }, get latent() { return [latentRG, latentB] } }
 }

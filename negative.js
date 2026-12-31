@@ -1,6 +1,7 @@
 // Photograph → restored scene light → exposed emulsion → developed negative.
 // All spatial emulsion effects use the physical size of the film frame.
-import { chromaSize, easelWeights, headTransmission, lamp } from './film.js'
+import { chromaSize, easelWeights, headTransmission, lamp, silverGrain } from './film.js'
+import { cloudSigma } from './grain.js'
 import { count } from './spectra.js'
 import { halfFloats, mipCount } from './gpu.js'
 
@@ -88,8 +89,10 @@ fn at(p: vec2i) -> vec3f { return textureLoad(source,clamp(p,vec2i(0),vec2i(text
   textureStore(dest,p,vec4f(min(x,vec3f(60000)),1));`)
 
 // ---- Resampling -------------------------------------------------------------
-// k[0].xy is the share of the sheet which the photograph fills.
-const resampleCode = io(['source: texture_2d<f32>', out]) + `
+// k[0].xy is the share of the sheet which the photograph fills. A second
+// photograph on the same film (k[0].z) adds its light to what is there, and
+// leaves the film around it dark.
+const resampleCode = io(['source: texture_2d<f32>', out, 'before: texture_2d<f32>']) + `
 fn at(p: vec2i) -> vec3f { return max(vec3f(0),textureLoad(source,clamp(p,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb); }
 // Interpolate near-perceptual values: ringing stays invisible in shadows.
 fn pack(v: vec3f) -> vec3f { return pow(v,vec3f(1.0/2.4)); }
@@ -101,6 +104,12 @@ fn lanczos(x: f32, a: f32) -> f32 {
   let source_size = vec2f(textureDimensions(source));
   let scale = source_size/(vec2f(size)*k[0].xy);
   let pos = ((uv-.5)/k[0].xy+.5)*source_size-.5;
+  var held = vec3f(0); var open = 1.0;
+  if (k[0].z > .5) {
+    held = textureLoad(before,p,0).rgb;
+    let edge = (.5*k[0].xy-abs(uv-.5))*vec2f(size); open = saturate(min(edge.x,edge.y)+.5);
+    if (open <= 0.0) { textureStore(dest,p,vec4f(held,1)); return; }
+  }
   if (max(scale.x,scale.y) > 1.02) {
     // Reduce scene light, not encoded values.
     let reach = vec2i(ceil(scale*2.0)); let origin = vec2i(floor(pos));
@@ -110,7 +119,7 @@ fn lanczos(x: f32, a: f32) -> f32 {
       let w = lanczos(d.x,2.0)*lanczos(d.y,2.0);
       total += at(q)*w; weight += w;
     }}
-    textureStore(dest,p,vec4f(max(total/weight,vec3f(0)),1)); return;
+    textureStore(dest,p,vec4f(min(held+open*max(total/weight,vec3f(0)),vec3f(60000)),1)); return;
   }
   let origin = vec2i(floor(pos)); let f = fract(pos);
   var total = vec3f(0); var weight = 0.0; var low = vec3f(1e6); var high = vec3f(-1e6);
@@ -122,11 +131,11 @@ fn lanczos(x: f32, a: f32) -> f32 {
   }}
   let v = total/weight;
   let slack = (high-low)*.12;
-  textureStore(dest,p,vec4f(pow(max(vec3f(0),clamp(v,low-slack,high+slack)),vec3f(2.4)),1));`)
+  textureStore(dest,p,vec4f(min(held+open*pow(max(vec3f(0),clamp(v,low-slack,high+slack)),vec3f(2.4)),vec3f(60000)),1));`)
 
 // ---- Emulsion ---------------------------------------------------------------
-const exposeCode = io(['scene: texture_2d<f32>', out, 'chroma: texture_2d_array<f32>', 'smp: sampler'], false) + main(`
-  let rgb = max(textureLoad(scene,p,0).rgb,vec3f(0));
+const exposeCode = io(['scene: texture_2d<f32>', out, 'chroma: texture_2d_array<f32>', 'smp: sampler']) + main(`
+  let rgb = max(textureLoad(scene,p,0).rgb,vec3f(0))*k[0].x;
   let top = max(rgb.r,max(rgb.g,rgb.b));
   if (top < 1e-7) { textureStore(dest,p,vec4f(0)); return; }
   let v = rgb/top;
@@ -137,7 +146,12 @@ const exposeCode = io(['scene: texture_2d<f32>', out, 'chroma: texture_2d_array<
 // Light scattered in the emulsion, then reflected from the film base.
 const scatterCode = io(['raw: texture_2d<f32>', out, 'near1: texture_2d<f32>', 'near2: texture_2d<f32>',
   'back1: texture_2d<f32>', 'back2: texture_2d<f32>', 'back3: texture_2d<f32>', 'smp: sampler']) + main(`
-  let sharp = textureLoad(raw,p,0);
+  // The core of the scattered light, 2.1 µm wide, is finer than a pixel.
+  let s = k[2].x; var sharp = vec4f(0); let last = vec2i(size)-1;
+  for (var j=-1; j<=1; j++) { for (var i=-1; i<=1; i++) {
+    let w = select(s,1.0-2.0*s,i == 0)*select(s,1.0-2.0*s,j == 0);
+    sharp += w*textureLoad(raw,clamp(p+vec2i(i,j),vec2i(0),last),0);
+  }}
   let tail = .62*textureSampleLevel(near1,smp,uv,0.0)+.38*textureSampleLevel(near2,smp,uv,0.0);
   let scattered = mix(sharp,tail,k[0]);
   let halo = .5714*textureSampleLevel(back1,smp,uv,0.0)+.2857*textureSampleLevel(back2,smp,uv,0.0)+.1429*textureSampleLevel(back3,smp,uv,0.0);
@@ -171,23 +185,28 @@ fn noise(q: vec2i, layer: u32) -> vec4f {
   let raw4 = log10(textureLoad(raw,p,0));
   let held = .94*textureSampleLevel(near,smp,uv,0.0).rgb+.0372*textureSampleLevel(far1,smp,uv,0.0).rgb+.0228*textureSampleLevel(far2,smp,uv,0.0).rgb;
   let logH = raw4.rgb-held;
-  // Dye clouds: independent in each layer, soft over neighbouring samples.
-  let b = k[1].y; var g = vec4f(0); var energy = 0.0;
+  // Dye clouds: a random number in each layer and pixel, soft over its
+  // neighbours. See film.js for how much, and grain.js for what lies between.
+  let b = k[1].z; var g = vec4f(0); var energy = 0.0;
   for (var j=-2; j<=2; j++) { for (var i=-2; i<=2; i++) {
     let w = exp(-.5*f32(i*i+j*j)/(b*b)); if (w < .004) { continue; }
-    g += w*noise(p+vec2i(i,j),7u); energy += w;
+    g += w*noise(p+vec2i(i,j),u32(k[1].w)); energy += w;
   }}
   g /= energy;
-  let colour = max(vec3f(0),curve(logH,1u)+curve(raw4.rgb,2u)*k[1].x*g.rgb);
+  let dye = curve(logH,1u); let deviation = curve(raw4.rgb,2u)*k[1].x;
+  // Few clouds in a pixel are spread like a count: never below none, and with
+  // a longer tail above.
+  let lean = min(vec3f(1.5),deviation/max(dye,vec3f(1e-4)))*max(vec3f(0),1.0-dye/k[2].xyz);
+  let colour = max(vec3f(0),dye+deviation*(g.rgb+lean*(g.rgb*g.rgb-1.0)/6.0));
   // Traditional silver emulsion: gamma .62, long shoulder, coarser grain.
   let h = raw4.a;
   let silver = 2.35/(1.0+exp(-1.12*(h-.62)));
-  let part = silver/2.45;
-  let mono = silver+k[1].x*1.05*sqrt(part*(1.04-part))*2.0*g.a;
+  let mono = silver+k[1].y*sqrt(silver)*g.a;
   textureStore(dest,p,vec4f(colour,max(0.0,mono)));`)
 
 // Spectral projection through the dyes. Every pixel integrates all 81 bands.
-const projectCode = view => io(['density: texture_2d<f32>', out, 'bands: array<vec4f>', 'smp: sampler']).replace('var bands', 'var<storage,read> bands') + `
+// The view is drawn at once; the light on the paper follows in slices of rows.
+const projectCode = view => (io(['density: texture_2d<f32>', out, 'bands: array<vec4f>', 'smp: sampler']).replace('var bands', 'var<storage,read> bands') + `
 fn hash(p: f32) -> f32 { return fract(52.982*fract(p*.06711056+.2917)); }
 fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash(i+1.0),f*f*(3.0-2.0*f))-.5; }
 ` + main(`
@@ -218,13 +237,15 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
   }
   let mono = exp(-2.302585*mix(d.a,0.0,rebate));
   ${view ? 'textureStore(dest,p,vec4f(total*k[1].x,mono)*open*(1.0+rim));'
-         : 'textureStore(dest,p,min(vec4f(60000),vec4f(total*k[1].x,mono*k[1].y)*open*(1.0+rim)));'}`)
+         : 'textureStore(dest,p,min(vec4f(60000),vec4f(total*k[1].x,mono*k[1].y)*open*(1.0+rim)));'}`))
+  .replace('id: vec3u) {', 'at: vec3u) {\n  let id = at+vec3u(0,u32(k[1].z),0);')
 // Mean silver density of an 18.4% grey card in the emulsion above.
 const greySilver = 2.35 / (1 + Math.exp(1.12 * .62))
 
 export function createNegative(kit) {
   const { device, compute, texture, buffer, uniform, level, buildMips, blur, linear } = kit
-  let stocks, curves, chroma, density, geometry
+  let stocks, curves, chroma, density, geometry, shots = 0, micron = 1
+  let serial = 7 // another piece of film has other grain
   const kept = {}
 
   function release(name) { kept[name]?.destroy(); kept[name] = null }
@@ -243,9 +264,12 @@ export function createNegative(kit) {
     device.queue.writeTexture({ texture: chroma }, halfFloats(next.film.chroma), { bytesPerRow: chromaSize * 8, rowsPerImage: chromaSize }, [chromaSize, chromaSize, 3])
   }
 
-  // Restored, scene-linear photograph at the working size.
-  async function load(source, width, height, tone = 1) {
+  // Restored, scene-linear photograph at the working size. With `add` its light
+  // joins the photographs already on this frame, so any number of them costs
+  // no more memory, printing time or development than one.
+  async function load(source, width, height, tone = 1, add = false) {
     const trash = []
+    if (add) ({ width, height } = geometry)
     const sizeIn = [source.width, source.height]
     const input = source.texture ?? device.createTexture({ label: 'Photograph', size: sizeIn, format: source.linear ? 'rgba32float' : 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT })
@@ -268,32 +292,37 @@ export function createNegative(kit) {
     }
     // A photograph of other proportions than the sheet keeps its own. The
     // carrier covers the rest.
-    const shape = sizeIn[0] / sizeIn[1] / (width / height)
-    const fit = Math.abs(shape - 1) < .004 ? [1, 1] : shape > 1 ? [1, 1 / shape] : [shape, 1]
-    const frame = uniform([...fit, ...Array(14).fill(0)])
-    trash.push(frame)
-    release('scene')
+    const window = add ? geometry.fit : [1, 1]
+    const shape = sizeIn[0] / sizeIn[1] / (width * window[0] / height / window[1])
+    const fit = (Math.abs(shape - 1) < .004 ? [1, 1] : shape > 1 ? [1, 1 / shape] : [shape, 1]).map((v, i) => v * window[i])
+    const frame = uniform([...fit, Number(add), ...Array(13).fill(0)])
+    const before = add ? kept.scene : texture(1, 1)
+    trash.push(frame, before)
+    if (!add) release('scene')
     kept.scene = texture(width, height, { label: 'Scene light', usage: GPUTextureUsage.COPY_SRC })
-    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene, frame], width, height)
+    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene, before, frame], width, height)
     await finish(encoder, trash)
-    geometry = { width, height, fit }
+    if (!add) { geometry = { width, height, fit }; serial = 7 + (serial - 6) % 1000 }
+    shots = add ? shots + 1 : 1
   }
 
   // Expose and develop the film. Repeats only when the stock or format changes.
-  async function develop(format) {
+  // `share` is the part of its full exposure that each photograph gives.
+  async function develop(format, share = 1) {
     const { width, height } = geometry
-    const micron = formats[format].width * 1000 / Math.max(width, height)
+    micron = formats[format].width * 1000 / Math.max(width, height)
     const trash = [], film = stocks.film
     const make = () => { const t = texture(width, height); trash.push(t); return t }
     let encoder = device.createCommandEncoder()
-    const raw = make(), exposed = make(), inhibitor = make()
-    compute(encoder, 'Expose film', exposeCode, [kept.scene, raw, chroma, linear], width, height)
+    const raw = make(), exposed = make(), inhibitor = make(), amount = uniform([share, ...Array(15).fill(0)])
+    trash.push(amount)
+    compute(encoder, 'Expose film', exposeCode, [kept.scene, raw, chroma, linear, amount], width, height)
     const wide = um => blur(encoder, raw, Math.max(.35, um / micron), trash)
-    const scatter = uniform([.76, .65, .67, .7, ...film.halation, .02, ...Array(8).fill(0)])
+    const scatter = uniform([.76, .65, .67, .7, ...film.halation, .02, Math.min(.33, .5 * (2.1 / micron) ** 2), ...Array(7).fill(0)])
     trash.push(scatter)
     compute(encoder, 'Scatter and halation', scatterCode, [raw, exposed, wide(9.8), wide(23), wide(65), wide(92), wide(113), linear, scatter], width, height)
     const grain = 1 / micron
-    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, Math.max(.32, 5.6 / micron), 0, 0, ...Array(8).fill(0)])
+    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain / micron, Math.max(.3, cloudSigma / micron), serial, ...film.top, 0, 0, 0, 0, 0])
     trash.push(settings)
     const release = uniform([film.range[0], film.range[1], film.size, 0, 0, 0, 0, 0, ...film.couplers.flatMap(r => [...r, 0])])
     trash.push(release)
@@ -305,46 +334,61 @@ export function createNegative(kit) {
     await finish(encoder, trash)
   }
 
-  // Shine the filtered lamp through the dyes. Cheap enough to repeat while the
-  // filters turn.
-  function project({ pack, filed = false, level: lampLevel = 1 }) {
-    const { width, height } = geometry
-    const { film, paper, gain } = stocks
-    const head = headTransmission(pack)
-    const trash = []
-    const bands = weights => {
-      const data = new Float32Array(count * 8)
-      for (let i = 0; i < count; i++) {
-        const on = film.known[i] ? 1 : 0
-        for (let c = 0; c < 3; c++) {
-          data[i * 8 + c] = film.dyes[i][c] * Math.LN10
-          data[i * 8 + 4 + c] = weights[c][i] * head[i] * on
-        }
-        data[i * 8 + 3] = film.base[i] * Math.LN10
+  // Shine the filtered lamp through the dyes, onto the paper or for the eye.
+  const bandsOf = (weights, pack) => {
+    const { film } = stocks, head = headTransmission(pack), data = new Float32Array(count * 8)
+    for (let i = 0; i < count; i++) {
+      const on = film.known[i] ? 1 : 0
+      for (let c = 0; c < 3; c++) {
+        data[i * 8 + c] = film.dyes[i][c] * Math.LN10
+        data[i * 8 + 4 + c] = weights[c][i] * head[i] * on
       }
-      const b = buffer(data); trash.push(b); return b
+      data[i * 8 + 3] = film.base[i] * Math.LN10
     }
-    if (!kept.light || kept.light.width !== width || kept.light.height !== height) {
-      release('light'); release('glow')
-      kept.light = texture(width, height, { label: 'Light on the paper layers', mips: mipCount(width, height), usage: GPUTextureUsage.COPY_SRC })
-      kept.glow = texture(width, height, { label: 'Visible projection', mips: mipCount(width, height) })
-    }
-    const encoder = device.createCommandEncoder()
-    const carrier = [height / width, .0045, filed ? .0062 : .0011, filed ? .0125 : 0]
-    const silver = 10 ** greySilver
-    const print = uniform([...carrier, gain * lampLevel, silver, 0, 0, ...film.clear, 0, ...geometry.fit, 0, 0])
-    const view = uniform([...carrier, 1, 1, 0, 0, ...film.clear, 0, ...geometry.fit, 0, 0])
-    trash.push(print, view)
-    compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0),
-      bands(paper.sensitivity.map(s => s.map((v, i) => v * lamp[i]))), null, print], width, height)
-    compute(encoder, 'Project for the eye', projectCode(true), [density, level(kept.glow, 0), bands(easelWeights), linear, view], kept.glow.width, kept.glow.height)
-    buildMips(encoder, kept.light); buildMips(encoder, kept.glow)
+    return buffer(data)
+  }
+  const settings = (filed, gain, silver, row) => uniform([geometry.height / geometry.width, .0045, filed ? .0062 : .0011, filed ? .0125 : 0,
+    gain, silver, row, 0, ...stocks.film.clear, 0, ...geometry.fit, 0, 0])
+  // The textures keep their identity for as long as the sheet keeps its size.
+  function ready() {
+    const { width, height } = geometry
+    if (kept.light?.width === width && kept.light.height === height) return
+    for (const name of ['light', 'glow', 'draft']) release(name)
+    kept.light = texture(width, height, { label: 'Light on the paper layers', mips: mipCount(width, height), usage: GPUTextureUsage.COPY_SRC })
+    kept.glow = texture(width, height, { label: 'Visible projection', mips: mipCount(width, height) })
+    const w = Math.ceil(width / 2), h = Math.ceil(height / 2)
+    kept.draft = texture(w, h, { label: 'Visible projection while the filters turn', mips: mipCount(w, h) })
+  }
+  let shown = 'glow'
+  function show({ pack, filed = false }, draft = false) {
+    ready()
+    shown = draft ? 'draft' : 'glow'
+    const encoder = device.createCommandEncoder(), dest = kept[shown], bands = bandsOf(easelWeights, pack), k = settings(filed, 1, 1, 0)
+    compute(encoder, 'Project for the eye', projectCode(true), [density, level(dest, 0), bands, linear, k], dest.width, dest.height)
+    buildMips(encoder, dest)
     device.queue.submit([encoder.finish()])
-    device.queue.onSubmittedWorkDone().then(() => trash.forEach(t => t.destroy()))
+    device.queue.onSubmittedWorkDone().then(() => { bands.destroy(); k.destroy() })
+  }
+  // One slice of the light for the paper. The last one completes it.
+  function project(encoder, job, row, rows, last) {
+    const { width } = geometry, { pack, filed = false, level: lampLevel = 1 } = job
+    job.bands ??= bandsOf(stocks.paper.sensitivity.map(s => s.map((v, i) => v * lamp[i])), pack)
+    const k = settings(filed, stocks.gain * lampLevel, 10 ** greySilver, row), done = [k]
+    compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0), job.bands, null, k], width, rows)
+    if (last) { buildMips(encoder, kept.light); done.push(job.bands) }
+    return done
   }
 
-  return { setStocks, load, develop, project,
-    get light() { return kept.light }, get glow() { return kept.glow }, get scene() { return kept.scene },
+  // What the magnifier shows of the grain in the projection. The amount is that
+  // of a grey card.
+  const look = () => {
+    const { film } = stocks, i = Math.round(-film.range[0] / (film.range[1] - film.range[0]) * (film.size - 1))
+    return { micron, width: geometry.width * micron, height: geometry.height * micron, seed: serial,
+      noise: [...film.curves.subarray(i * 12 + 8, i * 12 + 11), silverGrain * Math.sqrt(greySilver)] }
+  }
+  return { setStocks, load, develop, project, show, ready, look,
+    get shots() { return shots }, get draft() { return shown === 'draft' },
+    get light() { return kept.light }, get glow() { return kept[shown] }, get scene() { return kept.scene },
     get fit() { return geometry?.fit ?? [1, 1] },
     get density() { return kept.density }, get stocks() { return stocks }, formats }
 }

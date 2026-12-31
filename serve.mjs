@@ -1,7 +1,7 @@
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 
-const files = new Set(['index.html','style.css','app.js','controls.js','engine.js','film.js','geometry.js','gpu.js','motion.js','negative.js','optics.js','prints.js','radiance.js','sample.js','scene.js','spectra.js','timeline.js','tone.js','zip.js'])
+const files = new Set(['index.html','style.css','surface.js','viewer.js','app.js','bath.js','controls.js','engine.js','film.js','geometry.js','grain.js','gpu.js','motion.js','negative.js','optics.js','prints.js','radiance.js','sample.js','scale.js','scene.js','spectra.js','stocks.js','timeline.js','tone.js','zip.js'])
 const data = /^profiles\/\w+\.(json|txt)$/
 const types = {txt:'text/plain',json:'application/json',html:'text/html',js:'text/javascript',css:'text/css'}
 const port=Number(process.env.PORT)||4174

@@ -1,8 +1,14 @@
-:root{color-scheme:dark;--bg:#0b0b0b;--panel:#141414e8;--line:#2b2b2b;--text:#cfcfcf;--dim:#8b8b8b;--bright:#fff;--safe:#ff5b3d}
+:root{color-scheme:dark;--bg:#0b0b0b;--line:#2d2d2c;--text:#cdccc8;--dim:#8f8d88;--bright:#f6f4ef;--safe:#ff5b3d;
+  /* The lettering engraved on cameras and meters. DIN ships with Windows and
+     Apple systems, so nothing has to be loaded. */
+  --din:Bahnschrift,"DIN Alternate","DIN 2014","Roboto Condensed","Segoe UI",system-ui,sans-serif;
+  --metal:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.8' numOctaves='3' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 .55 -.24'/%3E%3C/filter%3E%3Crect width='160' height='160' filter='url(%23n)' opacity='.16'/%3E%3C/svg%3E"),linear-gradient(#1b1b1af0,#121211f0);--edge:inset 0 1px #ffffff14,inset 0 -1px #0009,0 10px 34px #000a}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{height:100%;margin:0}
-body{display:grid;grid-template:38px 1fr 26px / minmax(0,1fr);background:var(--bg);color:var(--text);font:13px/1.45 "Segoe UI",system-ui,sans-serif;overflow:hidden;user-select:none}
+body{display:grid;grid-template:38px 1fr 26px / minmax(0,1fr);background:var(--bg);color:var(--text);font:400 13.5px/1.42 var(--din);letter-spacing:.012em;overflow:hidden}
+body,dialog{user-select:none;-webkit-user-select:none}
+img{-webkit-user-drag:none}
 button,select,input{font:inherit;color:inherit}
 button{background:none;border:1px solid transparent;border-radius:3px;padding:4px 10px;cursor:pointer}
 button:hover:not(:disabled){background:#242424;color:var(--bright)}
@@ -11,9 +17,10 @@ button:disabled{color:#5d5d5d;cursor:default}
 select{background:#1d1d1d;border:1px solid var(--line);border-radius:3px;padding:3px 4px}
 a{color:inherit}
 .grow{flex:1}
-header,footer{overflow:hidden;display:flex;align-items:center;gap:6px;padding:0 10px;background:#111;border-bottom:1px solid var(--line);white-space:nowrap}
-header strong{font-weight:600;margin-right:10px;color:var(--bright)}
-footer{border:0;border-top:1px solid var(--line);color:var(--dim);font-size:12px}
+header,footer{overflow:hidden;display:flex;align-items:center;gap:6px;padding:0 12px;background:var(--metal);border-bottom:1px solid var(--line);white-space:nowrap}
+header strong{font-weight:500;margin-right:14px;color:var(--bright);font-size:12.5px;letter-spacing:.26em;text-transform:uppercase}
+footer{border:0;border-top:1px solid var(--line);color:var(--dim);font-size:12.5px}
+#info{font-variant-numeric:tabular-nums}
 #filename{color:var(--dim);overflow:hidden;text-overflow:ellipsis}
 #saved{color:var(--dim);margin-right:6px}
 #tray{display:flex;gap:4px}
@@ -24,21 +31,45 @@ main{position:relative;overflow:hidden;background:#000;touch-action:none}
 #guides{pointer-events:none}
 #guides line{stroke:#fff;stroke-width:1;stroke-dasharray:1 4;opacity:.75}
 #guides ellipse{fill:none;stroke:#fff;opacity:.75}
+#about{color:var(--dim);width:100%;text-align:left;padding:7px 0;border:0;border-top:1px solid var(--line);border-radius:0;font-size:12.5px}
+#about::after{content:"‹";float:right;transition:transform .2s}
+#about[aria-expanded=true]::after{transform:rotate(180deg)}
+#about:hover:not(:disabled){background:none}
+.about{margin:-1px 0 7px;font-size:12px;line-height:1.3;color:var(--dim)}
+#card{position:absolute;right:240px;top:12px;width:240px;max-height:calc(100% - 100px);overflow:auto;scrollbar-width:thin;padding:14px 16px;background:var(--metal);box-shadow:var(--edge);border:1px solid var(--line);border-radius:6px;font-size:12.5px}
+body:not([data-stage=bench]) #card{display:none}
+#card section+section{border-top:1px solid var(--line);margin-top:12px;padding-top:12px}
+#card h3{margin:0;font-size:14.5px;font-weight:600;color:var(--bright)}
+#card p{margin:2px 0 7px;color:var(--dim);line-height:1.35}
+#card dl{display:block}
+#card dl div{display:flex;justify-content:space-between;gap:8px}
+#card dt{color:var(--dim);font-size:11.5px;letter-spacing:.03em;text-transform:none;padding:0}
+#card dd{font-variant-numeric:tabular-nums}
+#card figure{margin:9px 0 0}
+#card figcaption{color:var(--dim);font-size:11.5px}
+#card svg{display:block;width:100%;fill:none;stroke-width:1.4;stroke-linejoin:round}
+#card .grid{stroke:#333;stroke-width:.7}
+#card figure p{display:flex;justify-content:space-between;margin:1px 0 0;font-size:11px}
 .chip{position:absolute;left:0;top:0;padding:1px 7px;background:#000b;border-color:#555;border-radius:9px;font-size:12px;font-variant-numeric:tabular-nums;cursor:ns-resize;touch-action:none}
-#panel{position:absolute;right:12px;top:12px;width:216px;max-height:calc(100% - 24px);overflow:auto;scrollbar-width:thin;padding:12px 14px;background:var(--panel);border:1px solid var(--line);border-radius:6px;transition:opacity .4s,transform .4s}
+#panel{position:absolute;right:12px;top:12px;width:216px;max-height:calc(100% - 24px);overflow:auto;scrollbar-width:thin;padding:12px 14px;background:var(--metal);box-shadow:var(--edge);border:1px solid var(--line);border-radius:6px;transition:opacity .4s,transform .4s}
 body:not([data-stage=bench]) #panel{opacity:0;transform:translateX(16px);pointer-events:none}
 #panel[inert]{opacity:.45}
+#panel fieldset:disabled{opacity:.42;transition:opacity .3s}
 .dial{display:grid;justify-items:center;gap:1px;touch-action:none}
 .dial svg{width:84px;height:84px;cursor:grab;border-radius:50%}
 .dial.large svg{width:150px;height:150px}
-.dial .ring{fill:#0e0e0e;stroke:#3a3a3a}
-.dial .knob{fill:#262626;stroke:#444}
+.dial .ring{fill:#0c0c0c;stroke:#3a3a38}
+.dial .marks text{font:500 8.2px var(--din);fill:#bdbbb5;text-anchor:middle;dominant-baseline:central}
+.dial .grip{fill:none;stroke:#4c4c49;stroke-width:3.4;stroke-dasharray:.9 1.05}
+.dial .knob{stroke:#5a5a56;stroke-width:.5}
 .dial .ticks{stroke:#8d8d8d;stroke-width:.8}
-.dial .mark{stroke:#fff;stroke-width:1.8;stroke-linecap:round}
+.dial .mark{stroke:#f6f4ef;stroke-width:1.7;stroke-linecap:round}
 .dial .index{fill:#fff}
 .dial svg.fine .ring,.dial svg:focus-visible .ring{stroke:#ddd}
 .dial svg:not(.fine).turning .knob{stroke:#ddd}
-.dial div{display:flex;gap:7px;color:var(--dim)}
+#panel label,#panel legend,.dial div span,#delayRow,#phase,.tag,dt{font-size:11.5px;letter-spacing:.07em;text-transform:uppercase}
+#panel select{letter-spacing:.01em}
+.dial div{display:flex;gap:7px;align-items:baseline;color:var(--dim)}
 .dial output{color:var(--bright);font-variant-numeric:tabular-nums}
 .pair{display:grid;grid-template-columns:1fr 1fr;margin:10px 0 12px}
 fieldset{border:0;border-top:1px solid var(--line);margin:0;padding:9px 0;min-width:0}
@@ -58,12 +89,12 @@ legend{display:contents}
 #materials{padding-bottom:0}
 label{display:flex;align-items:center;justify-content:space-between;gap:8px;margin:5px 0;color:var(--dim)}
 label select{width:130px;color:var(--text)}
-#views{position:absolute;left:12px;top:12px;display:flex;gap:2px;padding:3px;background:var(--panel);border:1px solid var(--line);border-radius:5px}
+#views{position:absolute;left:12px;top:12px;display:flex;gap:2px;padding:3px;background:var(--metal);box-shadow:var(--edge);border:1px solid var(--line);border-radius:5px}
 #views button{padding:3px 9px;color:var(--dim)}
 #views button[aria-pressed=true],#views button.on{color:var(--bright);background:#2a2a2a}
 #focusLight{margin-left:8px}
 body:not([data-stage=bench]) #focusLight{display:none}
-#dock{position:absolute;left:calc((100% - 240px)/2);bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:8px;background:var(--panel);border:1px solid var(--line);border-radius:8px;white-space:nowrap}
+#dock{position:absolute;left:calc((100% - 240px)/2);bottom:16px;transform:translateX(-50%);display:flex;align-items:center;gap:8px;padding:8px;background:var(--metal);box-shadow:var(--edge);border:1px solid var(--line);border-radius:8px;white-space:nowrap}
 body:not([data-stage=bench]) #dock{left:50%}
 #dock>button{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:38px;padding:0 15px;border-color:var(--line)}
 .icon{width:18px;height:18px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
@@ -72,13 +103,15 @@ body:not([data-stage=bench]) #dock{left:50%}
 #dock .main:disabled{background:#292929;color:#777;border-color:#292929}
 #timer{display:flex;align-items:center;border:1px solid var(--line);border-radius:4px;background:#0a0a0a}
 #timer button{height:36px;width:32px;padding:0;font-size:18px}
-#timer input{width:92px;border:0;background:none;text-align:right;font-size:28px;line-height:34px;font-weight:300;font-variant-numeric:tabular-nums;color:var(--bright);outline-offset:-3px}
+#timer input{width:92px;border:0;background:none;text-align:right;font-size:29px;line-height:34px;font-weight:300;letter-spacing:.02em;font-variant-numeric:tabular-nums;color:var(--bright);outline-offset:-3px}
 #timer i{font-style:normal;color:var(--dim);padding:8px 4px 0 5px}
 #delayRow{width:52px;padding:0;display:flex;align-items:stretch;flex-direction:column;gap:1px;font-size:11px;color:var(--dim)}
 #delayRow select{width:100%;font-size:12px;padding:1px 2px;color:var(--text)}
 body.lit #timer input{color:var(--safe)}
 #bath{display:flex;align-items:center;gap:10px;padding:0 6px}
-#phase{font-weight:400;min-width:86px}
+#phase{font-weight:400;min-width:82px}
+.scale{position:absolute;left:16px;bottom:16px;padding:0 0 3px;border:solid #fffc;border-width:0 1px 1px;height:20px;color:#fff;font-size:12px;line-height:14px;text-align:center;white-space:nowrap;text-shadow:0 0 3px #000,0 0 6px #000;pointer-events:none;font-variant-numeric:tabular-nums}
+.tag{position:absolute;left:0;top:0;color:#c9543c;opacity:.75;pointer-events:none;letter-spacing:.2em}
 progress{appearance:none;width:170px;height:3px;border:0;background:#333}
 progress::-webkit-progress-bar{background:#333}
 progress::-webkit-progress-value{background:#ddd}
@@ -96,8 +129,9 @@ dialog p{margin:10px 0;color:var(--dim)}
 #removeWord input{width:150px}
 #undo{color:var(--dim);margin-left:10px}
 .close{float:right;font-size:20px;line-height:1;padding:2px 8px}
-dl{display:grid;grid-template-columns:92px 1fr;gap:7px 12px;margin:0}
-dt{color:var(--bright)}dd{margin:0}
+dl{display:grid;grid-template-columns:104px 1fr;gap:7px 12px;margin:0}
+dt{color:var(--bright);padding-top:1px}dd{margin:0}
+#manual{max-width:720px;max-height:calc(100vh - 40px);scrollbar-width:thin}
 #viewer{width:100vw;height:100vh;max-width:none;max-height:none;margin:0;padding:0;border:0;border-radius:0;background:#0b0b0b}
 #viewer[open]{display:grid;grid-template-rows:38px 1fr}
 #collection{overflow:auto;padding:16px}
@@ -110,13 +144,15 @@ dt{color:var(--bright)}dd{margin:0}
 #compare{display:grid;gap:2px;grid-template-columns:repeat(2,1fr);min-height:0;background:#0b0b0b}
 #compare[data-count="1"]{grid-template-columns:1fr}
 #compare figure{margin:0;display:grid;grid-template-rows:1fr 26px;min-height:0}
-#compare .window{overflow:hidden;background:#191919;min-height:0;cursor:grab;touch-action:none}
-#compare img{width:100%;height:100%;object-fit:contain;display:block;pointer-events:none}
+#compare .window{position:relative;overflow:hidden;background:#191919;min-height:0;cursor:grab;touch-action:none}
+#compare canvas{width:100%;height:100%;display:block}
+#handling{color:var(--dim);margin-left:8px;overflow:hidden;text-overflow:ellipsis}
 #compare figcaption{padding:3px 10px;color:var(--dim);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #controls{display:none}
 @media (max-width:759px){
   #filename,#tray{display:none}
   #panel{top:52px;max-height:calc(100% - 130px)}
+  #card{right:12px;top:52px;max-height:calc(100% - 180px);z-index:2}
   #panel:not(.open){opacity:0;transform:translateX(16px);pointer-events:none;visibility:hidden}
   body[data-stage=bench] #controls{display:block}
   #dock,body:not([data-stage=bench]) #dock{left:50%;flex-wrap:wrap;justify-content:center;max-width:calc(100% - 12px)}

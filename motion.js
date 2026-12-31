@@ -32,9 +32,11 @@ export class Motion {
     this.shapes = shapes
     this.time = 0
     this.ceiling = 1.2 // just below the lens; it moves with the enlarger head
-    this.optics = { zoom: .93, focus: 0 }
-    this.aim = { zoom: .93, focus: 0 }
-    this.speed = { zoom: 0, focus: 0 }
+    // stop: position of the aperture ring, one unit for each f-stop from f/4.
+    // warm, tint: the filters in the colour head, -1 to 1.
+    this.optics = { zoom: .93, focus: 0, stop: 2, warm: 0, tint: 0 }
+    this.aim = { ...this.optics }
+    this.speed = { zoom: 0, focus: 0, stop: 0, warm: 0, tint: 0 }
     this.reset(1.5)
   }
 
@@ -144,8 +146,8 @@ export class Motion {
     if (this.still) return false
     let energy = this.held ? 1 : 0
     const near = (d, v) => { if (Math.abs(d) > 2e-6 || Math.abs(v) > 2e-5) energy = 1 }
-    for (const key of ['zoom', 'focus']) {
-      [this.optics[key], this.speed[key]] = settle(this.optics[key], this.speed[key], this.aim[key], 16)
+    for (const key in this.optics) {
+      [this.optics[key], this.speed[key]] = settle(this.optics[key], this.speed[key], this.aim[key], key === 'stop' ? 26 : 16)
       near(this.optics[key] - this.aim[key], this.speed[key])
     }
     const q = this.held
@@ -211,8 +213,8 @@ export class Motion {
   // An immutable pose. The same object is returned while nothing moves.
   pose() {
     if (this.cache) return this.cache
-    const p = this.paper
-    return this.cache = { ...this.optics, x: p.x, y: p.y, angle: p.angle, bend: [...p.bend],
+    const p = this.paper, { stop, ...optics } = this.optics
+    return this.cache = { ...optics, aperture: 4 * 2 ** (stop / 2), x: p.x, y: p.y, angle: p.angle, bend: [...p.bend],
       tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle })) }
   }
 }

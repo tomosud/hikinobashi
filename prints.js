@@ -1,5 +1,8 @@
 import { ask } from './controls.js'
 import { zip } from './zip.js'
+import { settle } from './motion.js'
+import { createViewer } from './viewer.js'
+import { scaleBar } from './scale.js'
 
 // Keep full-resolution blobs out of gallery queries. The two stores are
 // always changed together, including on a quota failure.
@@ -46,8 +49,8 @@ export function download(blob,label){
   setTimeout(()=>URL.revokeObjectURL(a.href),120000)
 }
 
-let rows=[], picked=[], working=false, revision=0, zoom=1, x=0,y=0
-const previewURLs=[], fullURLs=[]
+let rows=[], picked=[], working=false, revision=0
+const previewURLs=[]
 const viewer=$('viewer'), grid=$('grid'), compare=$('compare')
 function release(list){for(const url of list)URL.revokeObjectURL(url);list.length=0}
 function url(blob,list){const path=URL.createObjectURL(blob);list.push(path);return path}
@@ -220,22 +223,41 @@ $('undo').querySelector('button').onclick=()=>{
 $('downloadPrints').onclick=()=>save(chosen())
 $('deletePrints').onclick=()=>remove(chosen())
 
-function transform(){
-  for(const img of compare.querySelectorAll('img'))
-    img.style.transform='translate('+x*100+'%,'+y*100+'%) scale('+zoom+')'
+// ---- The print in the hand -------------------------------------------------
+// Every pane shows its sheet from the same point of view: tilted against the
+// light, and magnified at the same place.
+let maker=null, panes=[], moving=0, last=0
+export const connect=device=>{maker=createViewer(device)}
+const front={x:0,y:0,lean:0,turn:0,zoom:0} // zoom counts in powers of e
+const view={...front}, speed={...front}, goal={...front}
+const most=Math.log(40000)
+const point=v=>({...v,zoom:Math.exp(v.zoom)})
+function animate(now){
+  const dt=Math.min(.05,Math.max(.001,(now-last)/1000));last=now
+  let still=true
+  for(const key in view){
+    const old=view[key];
+    [view[key],speed[key]]=settle(old,speed[key],goal[key],key==='lean'||key==='turn'?11:17,dt)
+    const near=(key==='x'||key==='y'?1e-4/Math.exp(goal.zoom):1e-4)
+    if(Math.abs(view[key]-goal[key])>near||Math.abs(speed[key])>near*20)still=false
+  }
+  if(still)Object.assign(view,goal)
+  for(const p of panes){p.draw(point(view));scaleBar(p.scale,view.zoom>1.2?p.micron(point(view)):0)}
+  moving=still?0:requestAnimationFrame(animate)
 }
-function fit(){
-  x=y=0;zoom=1;transform()
-}
+function redraw(){if(!moving&&panes.length){last=performance.now()-16;moving=requestAnimationFrame(animate)}}
+function fit(){Object.assign(goal,front);redraw()}
+function empty(){revision++;panes.forEach(p=>p.close());panes=[];compare.replaceChildren()}
+new ResizeObserver(redraw).observe(compare)
 function show(full=false){
   if(!viewer.open)viewer.showModal()
-  const version=++revision
-  compare.replaceChildren();release(fullURLs);fit()
+  empty();Object.assign(goal,front);Object.assign(view,front)
+  const version=revision
   $('collection').hidden=full
   compare.hidden=!full
   $('compareBtn').hidden=full
   $('downloadPrints').hidden=$('deletePrints').hidden=full
-  $('allPrints').hidden=$('fitPrints').hidden=!full
+  $('allPrints').hidden=$('fitPrints').hidden=$('handling').hidden=!full
   selection()
   if(!full)return
   compare.dataset.count=picked.length
@@ -243,15 +265,21 @@ function show(full=false){
     const m=rows.find(row=>row.id===id)
     const frame=element('figure')
     const window=element('div',null,'window')
-    const img=thumbnail(m)
-    window.append(img)
+    const canvas=element('canvas')
+    canvas.setAttribute('role','img');canvas.setAttribute('aria-label',m.name+' · '+description(m))
+    const scale=element('span',null,'scale');scale.hidden=true
+    window.append(canvas,scale)
     const caption=element('figcaption',description(m)+(m.color?(m.film?' · '+m.film+' / '+m.paper:'')+(m.pack?' · M '+m.pack[1].toFixed(0)+' Y '+m.pack[2].toFixed(0):''):' · Grade '+m.grade)+' · f/'+m.aperture)
     caption.title=m.name+' · '+m.width+' × '+m.height
     frame.append(window,caption)
     compare.append(frame)
-    query('files','get',id).then(blob=>{
-      if(version===revision&&blob)img.src=url(blob,fullURLs)
-    })
+    const pane=Object.assign(maker.pane(canvas,m),{scale})
+    panes.push(pane)
+    query('files','get',id).then(async blob=>{
+      if(version!==revision||!blob)return
+      await pane.show(blob)
+      if(version===revision)redraw()
+    }).catch(error=>{console.error(error);caption.textContent='This print could not be read'})
   }
 }
 $('library').onclick=()=>{picked=[];show()}
@@ -259,33 +287,50 @@ $('back').onclick=()=>viewer.close()
 $('compareBtn').onclick=()=>show(true)
 $('allPrints').onclick=()=>show()
 $('fitPrints').onclick=fit
-viewer.onclose=()=>{revision++;release(fullURLs);compare.replaceChildren()}
+viewer.onclose=empty
+const paneAt=e=>panes.find(p=>p.canvas.parentNode===e.target.closest('.window'))
+const place=(e,r)=>[e.clientX-r.left,e.clientY-r.top]
+const within=(v,edge)=>Math.max(-edge,Math.min(edge,v))
+function look(x,y,aspect){goal.x=within(x,.5);goal.y=within(y,.5/aspect)}
 compare.onwheel=e=>{
-  const target=e.target.closest('.window')
-  if(!target)return
+  const pane=paneAt(e)
+  if(!pane)return
   e.preventDefault()
-  const r=target.getBoundingClientRect()
-  const next=Math.max(1,Math.min(40,zoom*Math.exp(-e.deltaY*.0018)))
-  x+=(e.clientX/r.width-r.left/r.width-.5-x)*(1-next/zoom)
-  y+=((e.clientY-r.top)/r.height-.5-y)*(1-next/zoom)
-  zoom=next
-  if(zoom===1)fit()
-  else transform()
+  const r=pane.canvas.getBoundingClientRect(), n=(e.deltaMode?e.deltaY*33:e.deltaY)*.0022
+  const zoom=Math.max(0,Math.min(most,goal.zoom-n*(goal.zoom>2?1.4:1))), k=1-Math.exp(goal.zoom-zoom)
+  // The spot under the pointer stays there.
+  const [x,y]=pane.spot(point(goal),...place(e,r))
+  look(goal.x+(x-goal.x)*k,goal.y+(y-goal.y)*k,pane.aspect)
+  goal.zoom=zoom
+  if(!zoom)goal.x=goal.y=0
+  redraw()
 }
 let drag
 compare.onpointerdown=e=>{
-  const pane=e.target.closest('.window')
+  const pane=paneAt(e)
   if(!pane)return
   e.preventDefault()
   compare.setPointerCapture(e.pointerId)
-  drag={x,y,px:e.clientX,py:e.clientY,w:pane.clientWidth,h:pane.clientHeight}
+  // A whole sheet is tilted. Under the magnifier it is moved about instead.
+  drag={pane,px:e.clientX,py:e.clientY,tilt:e.button===2||e.shiftKey||goal.zoom<.05}
 }
 compare.onpointermove=e=>{
   if(!drag)return
-  x=drag.x+(e.clientX-drag.px)/drag.w
-  y=drag.y+(e.clientY-drag.py)/drag.h
-  transform()
+  const dx=e.clientX-drag.px, dy=e.clientY-drag.py, r=drag.pane.canvas.getBoundingClientRect()
+  if(drag.tilt){
+    const turn=goal.turn-dx/r.height*2.1, lean=goal.lean-dy/r.height*2.1, k=Math.min(1,1.2/Math.hypot(turn,lean))
+    goal.turn=turn*k;goal.lean=lean*k
+  }else{
+    const a=drag.pane.spot(point(goal),drag.px-r.left,drag.py-r.top), b=drag.pane.spot(point(goal),...place(e,r))
+    look(goal.x+a[0]-b[0],goal.y+a[1]-b[1],drag.pane.aspect)
+  }
+  drag.px=e.clientX;drag.py=e.clientY
+  redraw()
 }
-compare.onlostpointercapture=()=>{drag=null}
+compare.onlostpointercapture=()=>{
+  drag=null
+  // Almost straight counts as straight, where the colours are exact.
+  if(Math.hypot(goal.lean,goal.turn)<.07){goal.lean=goal.turn=0;redraw()}
+}
+compare.oncontextmenu=e=>e.preventDefault()
 compare.ondblclick=fit
-

@@ -133,7 +133,21 @@ const couplers = [[.336, .353, .302], [.154, .319, .353], [.168, .226, .273]]
 // the part of the maximum density missing from the dyes.
 const slideCouplers = k => [[.12, .12, .06], [.08, .08, .06], [.06, .06, .06]].map(r => r.map(v => v * k))
 const slideStrength = { fujifilm_velvia_100: .9, fujifilm_provia_100f: 1.3 }
+// Relative size of the crystals in the three colour layers, and in the fast,
+// medium and slow part of each. The absolute size follows from granularity.
 const speck = { area: .2, layer: [1.6, 1.6, 3.2], sub: [2, 1, .5], uniform: [.97, .99, .97], base: .03 }
+// Diffuse rms granularity × 1000: visual density 1.0, 48 µm aperture. Kodak
+// gives colour negatives a print grain index instead, which has no conversion.
+// Those two are estimates. Portra 400 is taken as fine as Pro 400H. Ektar 100
+// has the index of Portra 400 at about 1.8 times its enlargement.
+export const granularity = {
+  fujifilm_provia_100f: { rms: 8 }, fujifilm_velvia_100: { rms: 8 }, kodak_ektachrome_100: { rms: 8 }, kodak_kodachrome_64: { rms: 10 },
+  fujifilm_pro_400h: { rms: 4 }, kodak_portra_400: { rms: 4, estimate: true }, kodak_ektar_100: { rms: 2.2, estimate: true },
+}
+const spotSide = Math.sqrt(Math.PI * 24 ** 2), spotLoss = .952 // of a 48 µm spot; the clouds on its rim blur the reading
+// The black-and-white film is made up. Its grain is that of a classic ISO 400
+// film, 17 at a density of 1, and grows with the root of density as silver does.
+export const silverGrain = .017 * spotSide
 
 export function prepareFilm(profile) {
   const data = profile.data ?? profile
@@ -186,6 +200,16 @@ export function prepareFilm(profile) {
       return top * top / particles * p * (1 - p * speck.uniform[c])
     }))
   }))
+  // Scale the crystals until a densitometer reads the published granularity.
+  const eye = d => -Math.log10(over(i => cmf[1][i] * lamp[i] * 10 ** -(data.base_density[i] ?? 0) * 10 ** -L.reduce((t, c) => t + (data.channel_density[i][c] ?? 0) * d[c], 0)) / over(i => cmf[1][i] * lamp[i]))
+  const reading = i => {
+    const d = curve[i], shares = L.map(c => (eye(d.map((v, k) => k === c ? v + .01 : v)) - eye(d.map((v, k) => k === c ? v - .01 : v))) / .02)
+    return Math.hypot(...L.map(c => shares[c] * grain[i][c])) / spotSide * spotLoss
+  }
+  let level = 0
+  for (let i = 0; i < size; i++) if (Math.abs(eye(curve[i]) - 1) < Math.abs(eye(curve[level]) - 1)) level = i
+  const told = granularity[profile.info?.stock], fine = told ? told.rms / 1000 / reading(level) : 1
+  for (const row of grain) for (const c of L) row[c] *= fine
   const curves = new Float32Array(size * 12)
   for (let i = 0; i < size; i++) for (const c of L) {
     curves[i * 12 + c] = silver[i][c]
@@ -198,7 +222,8 @@ export function prepareFilm(profile) {
   const base = data.base_density.map(v => v ?? 0)
   const halation = { strong: [.015, .005, 0], weak: [.08, .02, 0], no: [.3, .1, .015] }[profile.info?.antihalation ?? 'strong']
   return {
-    chroma, curves, size, known, dyes, base, halation, layer, grey, reversal, couplers: matrix,
+    rms: reading(level) * 1000, crystals: fine ** 2,
+    chroma, curves, size, known, dyes, base, halation, layer, grey, reversal, couplers: matrix, top,
     clear: reversal ? top : [0, 0, 0], // density of film which saw no light
     range: [data.log_exposure[0], data.log_exposure[size - 1]],
     develop: logH => L.map(c => {
@@ -280,7 +305,7 @@ export function neutralPack(film, paper, filters = dichroics) {
 }
 
 const profiles = new Map()
-async function profile(key) {
+export async function profile(key) {
   if (!profiles.has(key)) {
     const res = await fetch(new URL('./profiles/' + key + '.json', import.meta.url))
     if (!res.ok) throw Error('Missing profile: ' + key)

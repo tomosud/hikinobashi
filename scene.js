@@ -3,14 +3,23 @@
 // World units are paper widths: x right, y toward you, z up.
 import { frameFloats, opticsWGSL, shapes, toolSlots } from './optics.js'
 import { packFrame } from './engine.js'
+import { bathWGSL, Sheet } from './bath.js'
+import { closeUp, lookAt, surfaceWGSL, warpHeight, warpSlope } from './surface.js'
+import { cloudSigma, grainFloats, packGrain, silverSigma, usualGrain } from './grain.js'
 
-const grid = 80
-const common = opticsWGSL + /* wgsl */`
+const grid = 80, head = 72 // floats before the frame
+const common = opticsWGSL + bathWGSL + surfaceWGSL + /* wgsl */`
+fn grainAt(i: u32) -> vec4f { return magnify[i]; }
 struct Scene {
   eye: vec4f, right: vec4f, up: vec4f, forward: vec4f, // w: pixel angle, fx, fy, shift x
   room: vec4f,   // enlarger lamp, safelight, white light, time
   look: vec4f,   // paper mode, tray, projector exposure, print aspect
   extra: vec4f,  // ripple, colour, head visibility, selected tool
+  carry: Carry,  // the sheet in the trays
+  more: vec4f,   // near plane, canvas width and height, gap under the sheet
+  close: Look,    // the sheet, seen from close by
+  film: vec4f,   // of the negative: width and height, a pixel, a cloud, in µm
+  noise: vec4f,  // its grain, in three layers and in silver
   frame: Frame,
 }
 @group(0) @binding(0) var<storage,read> scene: Scene;
@@ -19,9 +28,12 @@ struct Scene {
 @group(0) @binding(3) var proof: texture_2d<f32>;
 @group(0) @binding(4) var print: texture_2d<f32>;
 @group(0) @binding(5) var fine: sampler;
+@group(0) @binding(6) var<storage,read> magnify: array<vec4f>;
 fn toolAt(i: i32) -> Tool { return scene.frame.tools[i]; }
-const NEAR = .01; const FAR = 40.0;
+const FAR = 40.0;
+const CLOSE = ${closeUp};
 fn clip(p: vec3f) -> vec4f {
+  let NEAR = scene.more.x;
   let q = p-scene.eye.xyz; let z = dot(q,scene.forward.xyz);
   return vec4f(dot(q,scene.right.xyz)*scene.right.w+scene.forward.w*z,dot(q,scene.up.xyz)*scene.up.w,(z*FAR-NEAR*FAR)/(FAR-NEAR),z);
 }
@@ -53,7 +65,15 @@ fn projected(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32, taps: i32) ->
   if (lamp < .002 || p.z > (*f).lens.x-.15) { return vec3f(0); }
   let ray = image(p,n,scene.look.w,f);
   let foot = distance(p,scene.eye.xyz)*scene.eye.w*f32(textureDimensions(glow).x)/(*f).lens.y;
-  let g = throughLens(glow,smp,ray.uv,ray.radius,foot,taps,0.0);
+  var g = throughLens(glow,smp,ray.uv,ray.radius,foot,taps,0.0);
+  // Close up, the grain of the film stands on the easel as sharp as the lens
+  // projects it. The paper gets the same grain.
+  let film = scene.film; let small = distance(p,scene.eye.xyz)*scene.eye.w*film.x/(*f).lens.y;
+  if (small < film.z*1.6 && skip < 0 && all(ray.uv > vec2f(0)) && all(ray.uv < vec2f(1))) {
+    let spread = ray.radius*film.x*.5;
+    let n = finer(ray.uv*film.xy,film.z,sqrt(film.w*film.w+spread*spread+.2*small*small),u32(scene.more.w)*4096u+1u);
+    g *= exp(-2.302585*vec4f(n,n.x)*scene.noise);
+  }
   return seen(g)*ray.gain*lamp*scene.look.z*visibleAlong(p,p,vec3f(0,0,(*f).lens.x),(*f).lens.w,.0004,f,skip,true);
 }
 fn ambient(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32) -> vec3f {
@@ -70,6 +90,19 @@ fn ambient(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32) -> vec3f {
 fn paperShape(p: vec2f, f: ptr<function,Pose>) -> f32 {
   let c = cos((*f).pose.z); let s = sin((*f).pose.z); let q = p-(*f).pose.xy;
   return box2(vec2f(c*q.x+s*q.y,c*q.y-s*q.x),vec2f(.5,.5/scene.look.w),.002);
+}
+// Shadow of the sheet in the air or under the surface, for the red lamp.
+fn sheetShadow(p: vec2f) -> f32 {
+  let c = scene.carry; let e = c.hold.xy; let g = vec2f(-e.y,e.x); let s = vec3f(-1.5,-1.3,2.1);
+  let all = hang(2.0*c.tray.x,c).x; var z = max(0.0,c.at.w)*.6; var d = 1.0;
+  for (var i=0; i<3; i++) {
+    let q = p+(s.xy-p)*z/s.z-c.at.xy; let cs = cos(c.at.z); let sn = sin(c.at.z);
+    let l = vec2f(cs*q.x+sn*q.y,cs*q.y-sn*q.x); let way = -dot(l,e)/all*2.0*c.tray.x;
+    d = box2((c.tray.x-way)*e+dot(l,g)*g,vec2f(.5,.5/c.tray.w),.002);
+    z = max(0.0,hang(clamp(way,0.0,2.0*c.tray.x),c).y);
+  }
+  let blur = .006+.2*z;
+  return mix(.45*exp(-max(d,0.0)/.016),.8*smoothstep(blur,-blur,d),smoothstep(0.0,.05,z));
 }
 fn ripple(p: vec2f) -> vec2f {
   let t = scene.room.w; var g = vec2f(0);
@@ -95,7 +128,7 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
   // Wall falling into darkness behind the bench.
   let wall = max(0.0,1.0-abs(v.ndc.y-.4)*.8);
   colour = (SAFE*scene.room.y*.012+vec3f(scene.room.z*.05))*wall;
-  let board = box2(p.xy-vec2f(0,.02),vec2f(1.22,.93),.02);
+  let board = box2(p.xy-vec2f(0,.02),vec2f(1.22,.93),.02)+scene.look.y*9.0;
   let px = t*scene.eye.w;
   if (ray.z < 0.0 && t < FAR*.9) {
     // Slightly behind the true surface, so a sheet lying on it always wins.
@@ -125,67 +158,109 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
     // Board edge catches a little safelight.
     colour += around*.05*exp(-pow((board+.004)/.003,2.0));
     if (tray > .001) {
+      let under = sheetShadow(p.xy); colour *= 1.0-under;
+      for (var i=0; i<2; i++) {
+      let at = p.xy-vec2f(f32(i)*scene.carry.tray.z,0);
       let half = vec2f(.5,.5/scene.look.w)+.085;
-      let d = box2(p.xy,half,.06);
-      let g = vec2f(box2(p.xy+vec2f(.002,0),half,.06)-d,box2(p.xy+vec2f(0,.002),half,.06)-d)/.002;
+      let d = box2(at,half,.06);
+      if (d > .35) { continue; }
+      let g = vec2f(box2(at+vec2f(.002,0),half,.06)-d,box2(at+vec2f(0,.002),half,.06)-d)/.002;
       let rim = smoothstep(.052,.047,d)*smoothstep(-.012,-.006,d);
       let profile = clamp((d+.008)/.056,0.0,1.0);
       let normal = normalize(vec3f(g*mix(-1.6,1.8,smoothstep(.35,.75,profile)),1.0));
-      let enamel = vec3f(.34,.335,.32);
-      let wave = ripple(p.xy*1.0);
+      // The stop bath stands in a darker tray.
+      let enamel = vec3f(.34,.335,.32)*select(1.0,.62,i == 1);
+      let wave = ripple(p.xy*1.0+f32(i)*3.7);
       var body = enamel*around*(1.0+.5*(wave.x+wave.y))*(.7+.3*smoothstep(0.0,-.05,d));
-      body *= 1.0-.45*exp(-max(paperShape(p.xy+vec2f(.006,-.008),&f),0.0)/.016);
+      body *= 1.0-under;
       let s = normalize(vec3f(-1.5,-1.3,2.1)-p); let h = normalize(s-ray);
       body += SAFE*scene.room.y*pow(max(0.0,dot(normalize(vec3f(wave*.55,1)),h)),420.0)*1.3;
-      let edge = enamel*1.15*ambient(p,normal,&f,-1)+SAFE*scene.room.y*pow(max(0.0,dot(normal,h)),60.0)*.55;
+      let edge = enamel*1.15*(1.0-under)*ambient(p,normal,&f,-1)+SAFE*scene.room.y*pow(max(0.0,dot(normal,h)),60.0)*.55;
       let inside = mix(body,edge,rim);
       let drop = 1.0-.6*exp(-max(d-.05,0.0)/.05);
       colour = mix(colour,select(colour*drop,inside,d < .05),tray);
+      }
     }
   }
   return Out(vec4f(colour,1),depth);
 }`
 
 const paperCode = common + /* wgsl */`
-struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p: vec3f }
+struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p: vec3f, @location(2) n: vec3f }
 @vertex fn vs(@builtin(vertex_index) id: u32) -> V {
   let corner = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(0,1),vec2f(1,0),vec2f(1,1))[id%6u];
   let cell = id/6u; let uv = (vec2f(f32(cell%${grid}u),f32(cell/${grid}u))+corner)/${grid}.0;
-  var f = scene.frame.pose; let p = onBoard(uv,scene.look.w,&f);
-  return V(clip(p.xyz+vec3f(0,0,.0012)),uv,p.xyz);
+  if (scene.look.x > .5 && scene.close.eye.w < CLOSE) {
+    // The sheet fills the view. The fragments find their own place on it.
+    let q = vec2f(f32(id&1u)*4.0-1.0,f32(id>>1u)*4.0-1.0);
+    return V(select(vec4f(2,2,2,1),vec4f(q,.5,1),id < 3u),q,vec3f(0),vec3f(0,0,1));
+  }
+  let gap = .0012*min(1.0,scene.close.eye.w);
+  if (scene.look.x > .5 && scene.look.x < 1.5) {
+    // Refraction makes what is under the surface look shallow.
+    let c = carried(uv,scene.carry); let p = c[0];
+    return V(clip(vec3f(p.xy,max(p.z,-.0015)+gap)),uv,p,c[1]);
+  }
+  var f = scene.frame.pose; var p = onBoard(uv,scene.look.w,&f);
+  if (scene.look.x > 1.5) { p.z = warp(p.xy).x; }
+  return V(clip(p.xyz+vec3f(0,0,gap)),uv,p.xyz,vec3f(0,0,1));
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
   var f = scene.frame.pose; let aspect = scene.look.w;
-  let n = paperNormal(v.uv,aspect,&f);
-  let view = normalize(scene.eye.xyz-v.p);
-  let mode = scene.look.x;
-  let dx = dpdx(v.uv); let dy = dpdy(v.uv);
+  let mode = scene.look.x; let wet = mode > .5 && mode < 1.5;
+  var n = v.n; if (!wet) { n = paperNormal(v.uv,aspect,&f); }
+  var dx = dpdx(v.uv); var dy = dpdy(v.uv); var p = v.p; var uv = v.uv;
+  let ray = viewRay(vec2f(v.at.x/scene.more.y*2.0-1.0,1.0-v.at.y/scene.more.z*2.0));
+  // Interpolated coordinates are too coarse for a magnifier. Meet the line of
+  // sight with the sheet instead.
+  if (mode < .5 && f.pivot.z == 0.0 && f.pose.w == 0.0) { p = scene.eye.xyz-ray*(scene.eye.z/min(-1e-4,ray.z)); p.z = 0.0; }
+  var spot = Meeting((uv-.5)*vec2f(1.0,1.0/aspect),vec2f(0),distance(scene.eye.xyz,p),Place(vec2i(0),vec2f(0)));
+  spot.place = placeOf(spot.at,aspect);
+  let close = mode > .5 && scene.close.eye.w < CLOSE;
+  if (close || mode > 1.5) { spot = resting(scene.eye.xyz,ray,scene.close,aspect); }
+  let foot = spot.away*scene.eye.w;
+  if (close) {
+    if (any(abs(spot.at) > vec2f(.5,.5/aspect))) { discard; }
+    uv = spot.at*vec2f(1.0,aspect)+.5; p = scene.eye.xyz+ray*spot.away;
+    let along = normalize(ray.xy+vec2f(1e-6,0)); let shape = vec2f(1.0,aspect);
+    dx = along*foot/max(.08,-ray.z)*shape; dy = vec2f(-along.y,along.x)*foot*shape;
+  }
+  let view = -ray;
   let tooth = soft(v.uv*vec2f(1.0,1.0/aspect)*900.0)-.5;
   let near = 1.0-smoothstep(.0004,.0022,length(dx));
-  if (dot(n,view) < 0.0) { return vec4f(vec3f(.62,.61,.58)*ambient(v.p,-n,&f,-1)*.8,1); }
-  let light = ambient(v.p,n,&f,-1);
+  if (dot(n,view) < 0.0) { return vec4f(vec3f(.62,.61,.58)*ambient(p,-n,&f,-1)*.8,1); }
+  let light = ambient(p,n,&f,-1);
   if (mode < .5) {
     // White side of undeveloped paper.
     let sheet = vec3f(.90,.885,.85)*(1.0+tooth*.05*near);
-    return vec4f(sheet*(light+projected(v.p,n,&f,-1,28)),1);
+    return vec4f(sheet*(light+projected(p,n,&f,-1,28)),1);
   }
   if (mode < 1.5) {
-    let wave = ripple(v.p.xy);
-    let q = clamp(v.uv+wave*.0022*vec2f(1,aspect),vec2f(.001),vec2f(.999));
-    let s = textureSampleGrad(proof,fine,q,dx,dy);
-    let tone = SAFE*scene.room.y*s.a;
+    var wave = ripple(p.xy);
+    let under = select(smoothstep(.003,-.004,p.z+(wave.x+wave.y)*.012),1.0,close); wave *= under;
+    // A magnifier rests on the water and calms it.
+    let sway = wave*.0022*min(1.0,spot.away/.3);
+    let q = clamp(uv+sway*vec2f(1,aspect),vec2f(0),vec2f(1));
+    var s = textureSampleGrad(proof,fine,q,dx,dy);
+    // The finished print, or a piece of it developed in full detail.
+    if (mode > 1.2) { s = textureSampleGrad(print,fine,q,dx,dy); }
+    else if (mode > 1.1) { s = textureSampleLevel(print,fine,q,0.0); }
+    // Red light sees the cyan dye, so the grain of that layer.
+    if (mode > 1.1) { s.a *= magnified(s.rgb,q,moved(spot.place,sway*250000.0),foot*250000.0).r/clamp(s.r,.0005,1.0); }
     let sun = normalize(vec3f(-1.5,-1.3,2.1)-v.p); let h = normalize(sun+view);
     let caustic = 1.0+.42*(wave.x+wave.y);
     var c = s.a*light*caustic*.95;
-    c += SAFE*scene.room.y*pow(max(0.0,dot(normalize(vec3f(wave*.55,1)),h)),420.0)*1.3;
-    c += SAFE*scene.room.y*.012;
+    // Under the surface the water shines, above it the wet paper does.
+    c += SAFE*scene.room.y*mix(pow(max(0.0,dot(n,h)),160.0)*.5,pow(max(0.0,dot(normalize(vec3f(wave*.55,1)),h)),420.0)*1.3,under);
+    c += SAFE*scene.room.y*(.012+.09*exp(-pow(select(p.z,-1.0,close)/.0035,2.0)));
     return vec4f(c,1);
   }
   // Finished print: colour-exact under white light. Alpha marks it, so the
   // display transform leaves it alone.
-  let s = textureSampleGrad(print,fine,v.uv,dx,dy).rgb;
+  let s = magnified(textureSampleGrad(print,fine,uv,dx,dy).rgb,uv,spot.place,foot*250000.0);
   let w = scene.room.z;
-  return vec4f(mix(s*light,s*w,smoothstep(.0,.6,w)),1.0-w);
+  let shown = finish(s,-ray,spot.slope,spot.at*250.0,foot*250.0,-scene.forward.z);
+  return vec4f(mix(s*light,shown*w,smoothstep(.0,.6,w)),1.0-w);
 }`
 
 // Tools are traced as solids extruded from the outline the exposure uses.
@@ -384,6 +459,7 @@ export function createScene(engine, canvas) {
     { binding: 1, visibility: 3, sampler: {} },
     ...[2, 3, 4].map(binding => ({ binding, visibility: 2, texture: {} })),
     { binding: 5, visibility: 2, sampler: {} },
+    { binding: 6, visibility: 2, buffer: { type: 'read-only-storage' } },
   ] })
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
   const make = (code, label, { blend, cull = 'none', flat = false } = {}) => {
@@ -398,7 +474,9 @@ export function createScene(engine, canvas) {
   const postModule = device.createShaderModule({ code: postCode })
   const post = device.createRenderPipeline({ layout: 'auto', vertex: { module: postModule, entryPoint: 'vs' }, fragment: { module: postModule, entryPoint: 'fs', targets: [{ format }] } })
   const fine = device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8 })
-  const uniforms = device.createBuffer({ size: (28 + frameFloats) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+  const uniforms = device.createBuffer({ size: (head + frameFloats) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+  const magnify = device.createBuffer({ size: grainFloats * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+  let magnified = null
   let pipelines, targets = {}, bloom, sized = ''
   ready.then(p => pipelines = p)
   function resize(w, h) {
@@ -436,22 +514,38 @@ export function createScene(engine, canvas) {
     return { o: l.eye, d: d.map(v => v * k) }
   }
 
+  // The spot of the sheet in the middle of the view, for the magnifier.
+  function closeLook(view, l, room, curl) {
+    const { x, y, distance } = view, aspect = engine.aspect, at = { x: 0, y: 0, eye: [0, 0, 1], distance: Math.max(distance, 1), aspect }
+    if (distance >= closeUp || room.paper === 'project') return lookAt({ ...at, distance: Math.max(distance, closeUp) })
+    if (room.paper === 'print') return lookAt({ x, y, eye: [l.eye[0] - x, l.eye[1] - y, l.eye[2] - curl], distance, aspect, slope: warpSlope(x, y) })
+    // Water makes the sheet in a tray look as if it lay just below the surface.
+    const spot = room.sheet?.find(() => [x, y]), [px, py, pz] = spot ? room.sheet.point(...spot) : [], a = room.sheet?.angle
+    if (!spot || pz > -.01) return lookAt({ ...at, distance: closeUp })
+    return lookAt({ x: spot[0], y: spot[1], eye: [l.eye[0] - px, l.eye[1] - py, l.eye[2]], distance, aspect, right: [Math.cos(a), Math.sin(a), 0], down: [-Math.sin(a), Math.cos(a), 0] })
+  }
   function draw(view, size, state, room) {
     if (!pipelines || !engine.negative.glow || !engine.print) return false
     resize(Math.round(size.width * size.ratio), Math.round(size.height * size.ratio))
+    // Distances count from the surface of the sheet, however it curls.
+    const curl = room.paper === 'print' ? warpHeight(view.x, view.y) : 0
+    if (curl) view = { ...view, z: view.z + curl }
     const l = lensOf(view, size)
-    const data = new Float32Array(28 + frameFloats)
-    const mode = { project: 0, wet: 1, print: 2 }[room.paper]
+    const data = new Float32Array(head + frameFloats), film = engine.negative.look()
+    const mode = { project: 0, wet: 1, sharp: 1.15, fixed: 1.25, print: 2 }[room.paper], close = closeLook(view, l, room, curl)
+    if (magnified !== room.grain) { magnified = room.grain; device.queue.writeBuffer(magnify, 0, packGrain(magnified ?? usualGrain())) }
     data.set([...l.eye, l.pixel / size.ratio, ...l.right, l.fx, ...l.up, l.fy, ...l.forward, l.shift,
       room.lamp, room.safe, room.white, room.time, mode, room.tray, room.exposure, engine.aspect,
-      room.ripple, Number(!!state.color), room.head, room.selected ?? -1])
-    data.set(packFrame(room.tools ? state : { ...state, tools: [] }), 28)
+      room.ripple, Number(!!state.color), room.head, room.selected ?? -1,
+      ...room.carry ?? new Sheet(engine.aspect).shape(), Math.min(.01, view.distance * .2), canvas.width, canvas.height, film.seed,
+      ...close, film.width, film.height, film.micron, state.color ? cloudSigma : silverSigma, ...film.noise])
+    data.set(packFrame(room.tools ? state : { ...state, tools: [] }), head)
     // Close to the paper there is hardly any lit air left to look through.
     // Seen from overhead the cone would only veil the picture on the paper.
     const haze = room.beam ? Math.max(0, Math.min(1, view.distance - .8)) * Math.max(0, Math.min(1, (1.4 - view.pitch) / .5)) : 0
-    data[28 + 14] = haze
+    data[head + 14] = haze
     device.queue.writeBuffer(uniforms, 0, data)
-    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine]
+    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }]
       .map((resource, binding) => ({ binding, resource })) })
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginRenderPass({
@@ -464,7 +558,7 @@ export function createScene(engine, canvas) {
     pass.setPipeline(paperP); pass.draw(grid * grid * 6)
     if (room.head > .01) {
       // Trace the machine only inside its outline on screen.
-      const h = data[28 + 8], w = canvas.width, tall = canvas.height
+      const h = data[head + 8], w = canvas.width, tall = canvas.height
       const boxes = [[-.27, -1.1, 0, .27, -.86, 3.85], [-.27, -1.1, h - .01, .27, .22, h + .98]]
       pass.setPipeline(headP)
       let x0 = w, y0 = tall, x1 = 0, y1 = 0
