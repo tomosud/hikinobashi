@@ -1,9 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { Exposure, between, testStrip } from './timeline.js'
+import { between, Exposure, Joiner } from './timeline.js'
 
 const tool = { x: 0, y: 0, z: .1, scale: 1, angle: 0 }
-const s = { x: 0, y: 0, angle: 0, bend: [1, 1, 0, 0], tools: [tool] }
+const s = { x: 0, y: 0, angle: 0, bend: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], tools: [tool] }
 test('a static exposure is one segment of the exact length', () => {
   const run = new Exposure(100, 6, s)
   for (let t = 116; t < 6200; t += 16) run.sample(t, s)
@@ -13,7 +13,7 @@ test('a static exposure is one segment of the exact length', () => {
 })
 test('paper and tools stop at the instant the timer ends', () => {
   const run = new Exposure(100, 1, s)
-  const next = { ...s, x: .2, bend: [1, 1, 1, 0], tools: [{ ...tool, x: .8, z: .3 }] }
+  const next = { ...s, x: .2, bend: [0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1], tools: [{ ...tool, x: .8, z: .3 }] }
   run.sample(2100, next)
   const [[a, b, t]] = run.take()
   assert.equal(a, s)
@@ -28,9 +28,32 @@ test('interpolation leaves its inputs untouched', () => {
   between(s, next, .5)
   assert.equal(s.tools[0].x, 0)
 })
-test('five test bands preserve the selected time in the middle', () => {
-  const path = testStrip(s, 6)
-  const values = [.1, .3, .5, .7, .9].map(x => path.reduce((t, [a, , dt]) => t + (a.strip < x ? dt : 0), 0))
-  assert.deepEqual(values, [2, 4, 6, 8, 10])
-  assert.ok(path.every(([a]) => a.tools.length === 0))
+
+const pose = (x, y = 0) => ({ x, y, angle: 0, zoom: 1, focus: 0, aperture: 8, color: true, format: '120', bend: Array(11).fill(0), tools: [] })
+const track = (f, n = 60) => Array.from({ length: n }, (_, i) => [pose(...f(i / 60)), pose(...f((i + 1) / 60)), 1 / 60])
+const joined = (steps, tolerance = 7e-5) => { const j = new Joiner(tolerance); return [...steps.flatMap(s => j.push(s)), ...j.flush()] }
+test('an even movement is joined without losing time or travel', () => {
+  const out = joined(track(t => [t * .1]))
+  assert.ok(out.length <= 6, String(out.length))
+  assert.ok(Math.abs(out.reduce((t, s) => t + s[2], 0) - 1) < 1e-9)
+  out.forEach((s, i) => i && assert.equal(s[0].x, out[i - 1][1].x))
+  assert.ok(Math.abs(out.at(-1)[1].x - .1) < 1e-9)
+})
+test('a joined movement stays within the tolerance of the real one', () => {
+  const f = t => [.01 * Math.sin(t * 3), .007 * Math.cos(t * 3)], out = joined(track(f))
+  assert.ok(out.length < 30, String(out.length))
+  let time = 0
+  for (const [a, b, s] of out) {
+    for (let k = 0; k * 60 < s * 3600 + .5; k++) {
+      const u = Math.min(1, k / 60 / s), [x, y] = f(time + u * s)
+      assert.ok(Math.hypot(a.x + (b.x - a.x) * u - x, a.y + (b.y - a.y) * u - y) < 8e-5)
+    }
+    time += s
+  }
+})
+test('a pause, a jump or a change of the lens is never joined over', () => {
+  const still = [pose(0), pose(0), 1], other = { ...pose(0), aperture: 11 }
+  assert.equal(joined([still, [other, other, 1]]).length, 2)
+  assert.equal(joined([still, [pose(.1), pose(.1), 1]]).length, 2)
+  assert.equal(joined([still, still]).length, 1)
 })

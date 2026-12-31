@@ -8,6 +8,14 @@
 <link rel="stylesheet" href="./style.css">
 </head>
 <body data-stage="load">
+<svg hidden>
+  <symbol id="i-expose" viewBox="0 0 20 20"><path d="M7 2h6v4l2 2.5H5L7 6z"/><path d="M8 11l-4 7M12 11l4 7M10 11.5V18"/></symbol>
+  <symbol id="i-develop" viewBox="0 0 20 20"><path d="M1.5 9l2 8h13l2-8"/><path d="M3.5 12.2q1.6-1.7 3.2 0t3.3 0 3.3 0 3.2 0"/><path d="M10 2q-2.2 2.9-2.2 4.3a2.2 2.2 0 0 0 4.4 0Q12.2 4.9 10 2z"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 20 20"><path d="M7 4v12M13 4v12" stroke-width="2.6"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 20 20"><path d="M5 5h10v10H5z" fill="currentColor"/></symbol>
+  <symbol id="i-light" viewBox="0 0 20 20"><path d="M7.5 14.5c0-2.5-2.5-3.5-2.5-6.5a5 5 0 0 1 10 0c0 3-2.5 4-2.5 6.5zM8 17.5h4"/></symbol>
+  <symbol id="i-save" viewBox="0 0 20 20"><path d="M10 3v9M6 8.5l4 4 4-4M3.5 16.5h13"/></symbol>
+</svg>
 <header>
   <strong>Hikinobashi</strong>
   <button id="open">Open</button>
@@ -23,8 +31,6 @@
   <canvas id="scene" aria-label="Darkroom bench"></canvas>
   <svg id="guides" aria-hidden="true"><line id="drop"/><ellipse id="foot" rx="5" ry="3"/></svg>
   <button id="height" class="chip" hidden title="Drag up or down to change height"></button>
-  <div id="bands" hidden></div>
-  <figure id="reference" hidden><img alt="Last test strip"><div></div></figure>
   <nav id="views" aria-label="View">
     <button data-view="bench">Bench</button><button data-view="work">Work</button><button data-view="top">Top</button>
     <button id="focusLight" aria-pressed="true" title="Shows the image through a safe filter (L)">Focus light</button>
@@ -41,18 +47,19 @@
     <label id="gradeRow" hidden>Contrast grade<select id="grade"><option>0</option><option>1</option><option selected>2</option><option>3</option><option>4</option><option>5</option></select></label>
     <fieldset id="materials">
       <label>Print<select id="stock"><option value="color">Color</option><option value="mono">B&amp;W</option></select></label>
-      <label class="color">Film<select id="film"><option value="kodak_portra_400">Portra 400</option><option value="kodak_ektar_100">Ektar 100</option><option value="fujifilm_pro_400h">Pro 400H</option></select></label>
+      <label class="color">Film<select id="film"><optgroup label="Negative"><option value="kodak_portra_400">Portra 400</option><option value="kodak_ektar_100">Ektar 100</option><option value="fujifilm_pro_400h">Pro 400H</option></optgroup><optgroup label="Slide"><option value="fujifilm_provia_100f">Provia 100F</option><option value="fujifilm_velvia_100">Velvia 100</option><option value="kodak_ektachrome_100">Ektachrome 100</option><option value="kodak_kodachrome_64">Kodachrome 64</option></optgroup></select></label>
+      <label title="How the photograph was made. Decides how far its highlights are opened">Photo<select id="tones"><option value="auto">Auto</option><option value="1">Strong curve</option><option value="0.6">Camera curve</option><option value="0">Linear</option></select></label>
       <label>Format<select id="format"><option value="135">35 mm</option><option value="120" selected>6 × 9</option><option value="4x5">4 × 5</option></select></label>
       <label>Carrier<select id="carrier"><option value="standard">Standard</option><option value="filed">Filed out</option></select></label>
-      <label class="color">Paper<select id="paper"><option value="kodak_portra_endura">Portra Endura</option><option value="fujifilm_crystal_archive_typeii">Crystal Archive II</option></select></label>
+      <label class="color">Paper<select id="paper"><optgroup label="From negatives"><option value="kodak_portra_endura">Portra Endura</option><option value="kodak_endura_premier">Endura Premier</option><option value="kodak_supra_endura">Supra Endura</option><option value="kodak_ultra_endura">Ultra Endura</option><option value="kodak_ektacolor_edge">Ektacolor Edge</option><option value="fujifilm_crystal_archive_typeii">Crystal Archive II</option></optgroup><optgroup label="Film, from negatives"><option value="kodak_2383">Vision 2383</option><option value="kodak_2393">Vision Premier 2393</option></optgroup><optgroup label="From slides"><option value="kodak_radiance_iii">Radiance III</option><option value="kodak_radiance_iii_copy">Radiance III Copy</option><option value="kodak_radiance_iii_hc">Radiance III HC</option></optgroup></select></label>
     </fieldset>
   </aside>
   <section id="dock">
-    <button id="secondary">Test strip</button>
-    <div id="timer"><button id="minus" aria-label="Less time">−</button><input id="time" inputmode="decimal" aria-label="Exposure seconds" value="6.0"><i>s</i><button id="plus" aria-label="More time">+</button></div>
+    <div id="timer"><button id="minus" aria-label="Less time">−</button><input id="time" inputmode="decimal" aria-label="Exposure seconds" value="6.00"><i>s</i><button id="plus" aria-label="More time">+</button></div>
+    <label id="delayRow" title="Time between the button and the lamp">Delay<select id="delay"><option value="0">0 s</option><option value="1">1 s</option><option value="2">2 s</option><option value="3">3 s</option><option value="4">4 s</option><option value="5">5 s</option><option value="7">7 s</option><option value="10">10 s</option></select></label>
     <div id="bath" hidden><b id="phase"></b><progress id="fill" max="1" value="0"></progress><select id="speed" aria-label="Development speed"><option value="1">1×</option><option value="5" selected>5×</option><option value="20">20×</option></select></div>
-    <button id="primary" class="main" disabled>Expose</button>
-    <button id="next">Develop</button>
+    <button id="primary" class="main" disabled><svg class="icon" aria-hidden="true"><use href="#i-expose"/></svg><span>Expose</span></button>
+    <button id="next"><svg class="icon" aria-hidden="true"><use href="#i-develop"/></svg><span>Develop</span></button>
     <button id="discard" hidden>New sheet</button>
   </section>
   <p id="wait" role="status">Preparing the negative</p>
@@ -60,7 +67,7 @@
 <footer><span id="hint"></span><span class="grow"></span><span id="info"></span></footer>
 
 <dialog id="viewer">
-  <header><strong>Prints</strong><button id="allPrints">All prints</button><button id="fitPrints">Fit</button><button id="compareBtn">Compare</button><span class="grow"></span><button id="back">Back to the bench</button></header>
+  <header><strong>Prints</strong><button id="allPrints">All prints</button><button id="fitPrints">Fit</button><button id="compareBtn">Compare</button><button id="downloadPrints">Download all</button><button id="deletePrints">Delete all</button><span id="undo" role="status" hidden><span></span><button>Undo</button></span><span class="grow"></span><button id="back">Back to the bench</button></header>
   <section id="collection"><p id="empty">Finished prints are kept here, in this browser, until you delete them.</p><div id="grid"></div></section>
   <section id="compare" hidden></section>
 </dialog>
@@ -69,13 +76,23 @@
   <dl>
     <dt>Focus</dt><dd>The negative starts slightly out of focus. Wheel over the paper to look closer, then turn the Focus dial. Its outer ring moves ten times finer.</dd>
     <dt>Look around</dt><dd>Drag the empty bench to orbit, wheel to zoom, middle-drag to pan. Keys 1, 2 and 3 choose a view.</dd>
-    <dt>Test strip</dt><dd>A card uncovers less of the sheet after each pulse, for five times from ⅓ to 1⅔ of the timer. Develop it, then click the band you like.</dd>
-    <dt>Expose</dt><dd>Space starts and pauses the lamp. Expose the same sheet as often as you want.</dd>
-    <dt>Shade</dt><dd>Drag a tool into the light, or hold the right button to use your hand. Wheel sets size, Shift + wheel sets height, Alt + wheel rotates. While you drag, the wheel sets height. Higher tools cast softer shadows.</dd>
-    <dt>Paper</dt><dd>Drag the sheet to slide it. Pull an edge or corner inward to curl it, or hold Shift to tilt it. Double-click to flatten. Hold Alt for tiny movements; arrow keys nudge.</dd>
+    <dt>Expose</dt><dd>The buttons and the wheel change the time by 0.1 s, or by 0.01 s with Shift. Hold a button to keep counting. The lamp comes on after the delay, so you can take hold of a tool first. Space starts and pauses it. It keeps running when you leave the window.</dd>
+    <dt>Double exposure</dt><dd>Expose the same sheet as often as you want. To add another picture, open it after the first exposure and choose Same sheet. Each exposure adds light, so shorten them or shade the part meant for the other picture.</dd>
+    <dt>Slides</dt><dd>Slide film prints on reversal paper. There more light makes the print lighter, a tool in the light darkens, and paper without light turns black.</dd>
+    <dt>Photo</dt><dd>Before it meets the film, a photo is turned back into scene light. Auto judges from its highlights how strongly the camera bent them. If bright parts look wrong, choose the curve yourself.</dd>
+    <dt>Shade</dt><dd>Drag a tool into the light, or hold the right button to use your hand. Wheel sets size, Shift + wheel sets height, Alt + wheel rotates. While you drag, the wheel sets height. A tool can go up to just below the lens. Higher tools cast larger, softer shadows. Raised tools are drawn clear so you can see the picture; the light does not pass.</dd>
+    <dt>Paper</dt><dd>Drag the sheet to slide it. Pull an edge or corner inward to curl it, as many of them as you like, or hold Shift to tilt the whole sheet. Double-click to flatten. Hold Alt for tiny movements; arrow keys nudge.</dd>
     <dt>Develop</dt><dd>The image appears under the safelight. Stop early for a lighter print. Turn on the lights to see its colors.</dd>
+    <dt>Prints</dt><dd>Finished prints stay in this browser. Tick some, or none for all, to download them together as a ZIP or to delete them.</dd>
   </dl>
-  <p>Film and paper measurements by Andrea Volpato, <a href="https://github.com/andreavolpato/spektrafilm" target="_blank" rel="noopener">spektrafilm</a>, <a href="./profiles/SPEKTRAFILM_LICENSE.txt">CC BY-SA 4.0</a> (<a href="./profiles/CHANGELOG.txt">changes</a>). B&amp;W is a generic emulsion, not a measured stock.</p>
+  <p>Film and paper measurements by Andrea Volpato, <a href="https://github.com/andreavolpato/spektrafilm" target="_blank" rel="noopener">spektrafilm</a>, <a href="./profiles/SPEKTRAFILM_LICENSE.txt">CC BY-SA 4.0</a> (<a href="./profiles/CHANGELOG.txt">changes</a>). Radiance III papers were read from the curves in Kodak publications E-1766, E-2410 and E-2411. Vision 2383 and 2393 are films made for projection, shown here as if on a light table. B&amp;W is a generic emulsion, not a measured stock.</p>
+</dialog>
+<dialog id="again"><h2>Change the negative</h2><p>This sheet already holds an image. Expose the new photo on top of it, or start a new sheet?</p>
+  <div class="choices"><button value="cancel">Cancel</button><button value="new">New sheet</button><button value="keep" class="strong">Same sheet</button></div>
+</dialog>
+<dialog id="remove"><h2></h2><p></p>
+  <label id="removeWord">Type DELETE to confirm<input autocomplete="off" spellcheck="false"></label>
+  <div class="choices"><button value="cancel">Cancel</button><button value="save">Download first</button><button value="delete" class="danger">Delete</button></div>
 </dialog>
 <dialog id="notice"><button class="close" aria-label="Close">×</button><h2></h2><p></p></dialog>
 <script type="module" src="./app.js"></script>

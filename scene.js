@@ -19,6 +19,7 @@ struct Scene {
 @group(0) @binding(3) var proof: texture_2d<f32>;
 @group(0) @binding(4) var print: texture_2d<f32>;
 @group(0) @binding(5) var fine: sampler;
+fn toolAt(i: i32) -> Tool { return scene.frame.tools[i]; }
 const NEAR = .01; const FAR = 40.0;
 fn clip(p: vec3f) -> vec4f {
   let q = p-scene.eye.xyz; let z = dot(q,scene.forward.xyz);
@@ -47,7 +48,7 @@ fn eyes() -> vec4f {
   return vec4f(tone*.62/y,0);
 }
 // Projected negative arriving at a surface, blurred by its own height.
-fn projected(p: vec3f, n: vec3f, f: ptr<function,Frame>, skip: i32, taps: i32) -> vec3f {
+fn projected(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32, taps: i32) -> vec3f {
   let lamp = scene.room.x;
   if (lamp < .002 || p.z > (*f).lens.x-.15) { return vec3f(0); }
   let ray = image(p,n,scene.look.w,f);
@@ -55,7 +56,7 @@ fn projected(p: vec3f, n: vec3f, f: ptr<function,Frame>, skip: i32, taps: i32) -
   let g = throughLens(glow,smp,ray.uv,ray.radius,foot,taps,0.0);
   return seen(g)*ray.gain*lamp*scene.look.z*visibleAlong(p,p,vec3f(0,0,(*f).lens.x),(*f).lens.w,.0004,f,skip,true);
 }
-fn ambient(p: vec3f, n: vec3f, f: ptr<function,Frame>, skip: i32) -> vec3f {
+fn ambient(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32) -> vec3f {
   let s = vec3f(-1.5,-1.3,2.1); let toward = normalize(s-p);
   let d2 = dot(s-p,s-p)/8.9;
   let red = SAFE*scene.room.y*(max(0.0,dot(n,toward))*visible(p,s,.42,.002,f,skip)/d2+.16*(.6+.4*n.z));
@@ -66,7 +67,7 @@ fn ambient(p: vec3f, n: vec3f, f: ptr<function,Frame>, skip: i32) -> vec3f {
   }
   return red+white;
 }
-fn paperShape(p: vec2f, f: ptr<function,Frame>) -> f32 {
+fn paperShape(p: vec2f, f: ptr<function,Pose>) -> f32 {
   let c = cos((*f).pose.z); let s = sin((*f).pose.z); let q = p-(*f).pose.xy;
   return box2(vec2f(c*q.x+s*q.y,c*q.y-s*q.x),vec2f(.5,.5/scene.look.w),.002);
 }
@@ -86,7 +87,7 @@ struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
 }
 struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
 @fragment fn fs(v: V) -> Out {
-  var f = scene.frame;
+  var f = scene.frame.pose;
   let ray = viewRay(v.ndc);
   let t = -scene.eye.z/min(ray.z,-1e-5);
   let p = scene.eye.xyz+ray*t;
@@ -113,15 +114,16 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
     base += vec3f(.055)*ink*(1.0-smoothstep(.004,.012,px));
     var albedo = mix(base,bench,smoothstep(-px,px,board));
     let paper = paperShape(p.xy,&f);
-    let lift = max(f.bend.z,f.bend.w);
+    let lift = max(f.pose.w,max(max(max(f.corners.x,f.corners.y),max(f.corners.z,f.corners.w)),max(max(f.edges.x,f.edges.y),max(f.edges.z,f.edges.w))));
     var shade = 1.0-.55*exp(-max(paper,0.0)/(.007+.03*lift))*(1.0-tray);
     shade *= 1.0-.5*exp(-max(board,0.0)/.03)*step(0.0,board);
     // The sheet stops the lamp over its whole footprint, even when lifted.
     let lit = select(0.0,1.0,board < 0.0)*smoothstep(-.001,.002,paper);
-    var light = ambient(p,up,&f,-1)*shade+projected(p,up,&f,-1,14)*lit;
+    let around = ambient(p,up,&f,-1);
+    var light = around*shade+projected(p,up,&f,-1,14)*lit;
     colour = albedo*light;
     // Board edge catches a little safelight.
-    colour += ambient(p,up,&f,-1)*.05*exp(-pow((board+.004)/.003,2.0));
+    colour += around*.05*exp(-pow((board+.004)/.003,2.0));
     if (tray > .001) {
       let half = vec2f(.5,.5/scene.look.w)+.085;
       let d = box2(p.xy,half,.06);
@@ -131,7 +133,7 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
       let normal = normalize(vec3f(g*mix(-1.6,1.8,smoothstep(.35,.75,profile)),1.0));
       let enamel = vec3f(.34,.335,.32);
       let wave = ripple(p.xy*1.0);
-      var body = enamel*ambient(p,up,&f,-1)*(1.0+.5*(wave.x+wave.y))*(.7+.3*smoothstep(0.0,-.05,d));
+      var body = enamel*around*(1.0+.5*(wave.x+wave.y))*(.7+.3*smoothstep(0.0,-.05,d));
       body *= 1.0-.45*exp(-max(paperShape(p.xy+vec2f(.006,-.008),&f),0.0)/.016);
       let s = normalize(vec3f(-1.5,-1.3,2.1)-p); let h = normalize(s-ray);
       body += SAFE*scene.room.y*pow(max(0.0,dot(normalize(vec3f(wave*.55,1)),h)),420.0)*1.3;
@@ -149,11 +151,11 @@ struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p:
 @vertex fn vs(@builtin(vertex_index) id: u32) -> V {
   let corner = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(0,1),vec2f(1,0),vec2f(1,1))[id%6u];
   let cell = id/6u; let uv = (vec2f(f32(cell%${grid}u),f32(cell/${grid}u))+corner)/${grid}.0;
-  var f = scene.frame; let p = onBoard(uv,scene.look.w,&f);
+  var f = scene.frame.pose; let p = onBoard(uv,scene.look.w,&f);
   return V(clip(p.xyz+vec3f(0,0,.0012)),uv,p.xyz);
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
-  var f = scene.frame; let aspect = scene.look.w;
+  var f = scene.frame.pose; let aspect = scene.look.w;
   let n = paperNormal(v.uv,aspect,&f);
   let view = normalize(scene.eye.xyz-v.p);
   let mode = scene.look.x;
@@ -165,7 +167,7 @@ struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p:
   if (mode < .5) {
     // White side of undeveloped paper.
     let sheet = vec3f(.90,.885,.85)*(1.0+tooth*.05*near);
-    return vec4f(sheet*(light+projected(v.p,n,&f,-1,40)),1);
+    return vec4f(sheet*(light+projected(v.p,n,&f,-1,28)),1);
   }
   if (mode < 1.5) {
     let wave = ripple(v.p.xy);
@@ -208,21 +210,21 @@ fn solid(p: vec3f, tool: Tool, thin: f32) -> f32 {
     return max(length(e)-r,d);
   }
   let r = min(.0015,th*.6);
-  let e = vec2f(blade(kind,local)*tool.a.w+r,z-th+r);
+  let e = vec2f(blade(kind,local,tool.a.w)*tool.a.w+r,z-th+r);
   var d = min(max(e.x,e.y),0.0)+length(max(e,vec2f(0)))-r;
   if (kind == 3 || kind == 4) { d = min(d,length(vec2f(max(0.0,(wire(kind,local)+.0018)*tool.a.w),z))-max(.0018*tool.a.w,thin)); }
   return d;
 }
 struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
 @fragment fn fs(v: V, @builtin(front_facing) front: bool) -> Out {
-  var f = scene.frame; let tool = f.tools[v.id];
+  var f = scene.frame.pose; let tool = scene.frame.tools[v.id];
   let ray = normalize(v.p-scene.eye.xyz); let start = distance(v.p,scene.eye.xyz);
   let pixel = scene.eye.w;
   var t = start; var best = 1e3; var at = t;
   for (var i=0; i<72; i++) {
     let d = solid(scene.eye.xyz+ray*t,tool,t*pixel*.55);
     if (d/t < best) { best = d/t; at = t; }
-    if (d < t*pixel*.15 || t > start+2.6) { break; }
+    if (d < t*pixel*.15 || t > start+2.6*max(1.0,tool.a.w)) { break; }
     t += max(d*.9,t*pixel*.2);
   }
   let alpha = 1.0-smoothstep(.0,pixel*1.1,best-pixel*.1);
@@ -245,8 +247,18 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
     // Cut edge glows softly on the tool in hand.
     colour += (vec3f(.10)+SAFE*.05)*pow(saturate(1.0-abs(n.z)),1.5)*(1.0-scene.room.z*.6);
   }
+  // Raised tools are drawn like clear film, so that the picture and the shadow
+  // under them stay in sight. In the light they block everything as before.
+  let q = p.xy-tool.a.xy;
+  let flat = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x)/tool.a.w;
+  let inside = -blade(kind,flat,tool.a.w)*tool.a.w;
+  let raised = smoothstep(.008,.07,tool.a.z);
+  let rim = 1.0-smoothstep(0.0,max(.0035,at*pixel*2.2),inside);
+  let chosen = i32(v.id) == i32(scene.extra.w);
+  colour += vec3f(select(.05,.13,chosen))*rim*raised*(1.0-scene.room.z*.6);
+  let cover = alpha*mix(1.0,mix(select(.2,.3,kind == 7),.8,rim),raised);
   let c = clip(p);
-  return Out(vec4f(colour*alpha,alpha),c.z/c.w);
+  return Out(vec4f(colour*cover,cover),c.z/c.w);
 }`
 
 const headCode = common + /* wgsl */`
@@ -257,7 +269,7 @@ struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
 fn box3(p: vec3f, h: vec3f, r: f32) -> f32 { let q = abs(p)-h+r; return length(max(q,vec3f(0)))+min(0.0,max(q.x,max(q.y,q.z)))-r; }
 fn tube(p: vec3f, r: f32, h: f32) -> f32 { let d = vec2f(length(p.xy)-r,abs(p.z)-h); return min(0.0,max(d.x,d.y))+length(max(d,vec2f(0))); }
 fn machine(p: vec3f) -> vec2f {
-  let l = scene.frame.lens.x; let q = p-vec3f(0,0,l);
+  let l = scene.frame.pose.lens.x; let q = p-vec3f(0,0,l);
   var d = vec2f(box3(p-vec3f(0,-.98,1.9),vec3f(.055,.035,1.9),.012),1.0);
   d = min(d,vec2f(box3(p-vec3f(0,-.98,.03),vec3f(.17,.11,.03),.01),1.0));
   let arm = min(box3(q-vec3f(0,-.55,.36),vec3f(.07,.42,.045),.012),box3(q-vec3f(0,-.98,.36),vec3f(.11,.085,.13),.015));
@@ -285,7 +297,7 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
   }
   let alpha = (1.0-smoothstep(0.0,pixel*1.1,best-pixel*.25))*scene.extra.z;
   if (alpha < .01) { discard; }
-  var f = scene.frame;
+  var f = scene.frame.pose;
   let p = scene.eye.xyz+ray*at; let e = .0012;
   let n = normalize(vec3f(machine(p+vec3f(e,0,0)).x-machine(p-vec3f(e,0,0)).x,machine(p+vec3f(0,e,0)).x-machine(p-vec3f(0,e,0)).x,machine(p+vec3f(0,0,e)).x-machine(p-vec3f(0,0,e)).x)+vec3f(0,0,1e-6));
   var albedo = vec3f(.10); if (id == 1.0) { albedo = vec3f(.24); } if (id == 4.0) { albedo = vec3f(.035); } if (id == 5.0) { albedo = vec3f(.13); } if (id == 3.0) { albedo = vec3f(.05); }
@@ -308,7 +320,7 @@ struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
   let q = vec2f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0); return V(vec4f(q,0,1),q);
 }
 @fragment fn fs(v: V) -> @location(0) vec4f {
-  var f = scene.frame; let ray = viewRay(v.ndc); let eye = scene.eye.xyz;
+  var f = scene.frame.pose; let ray = viewRay(v.ndc); let eye = scene.eye.xyz;
   // Enter and leave the pyramid of light exactly, so few smooth steps suffice.
   var a = 0.0; var b = 12.0; let h = f.lens.x;
   let half = .5*f.lens.y*vec2f(1.0,1.0/scene.look.w);
@@ -323,7 +335,7 @@ struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
     if (slope > 0.0) { b = min(b,gap/slope); } else { a = max(a,gap/slope); }
   }
   if (b <= a) { discard; }
-  let eye2 = eyes(); let steps = 20; var total = vec3f(0);
+  let eye2 = eyes(); let steps = 16; var total = vec3f(0);
   let j = .5+.35*(dither(v.at.xy)-.5);
   for (var i=0; i<steps; i++) {
     let p = eye+ray*mix(a,b,(f32(i)+j)/f32(steps));
@@ -343,13 +355,14 @@ struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f }
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
 @group(0) @binding(2) var bloom: texture_2d<f32>;
+@group(0) @binding(3) var beam: texture_2d<f32>;
 fn dither(p: vec2f) -> f32 { return fract(52.9829189*fract(dot(p,vec2f(.06711056,.00583715)))); }
 @fragment fn fs(v: V) -> @location(0) vec4f {
   let s = textureLoad(image,vec2i(v.at.xy),0);
   var halo = vec3f(0);
   for (var i=1.0; i<6.0; i+=1.0) { halo += textureSampleLevel(bloom,smp,v.uv,i).rgb*exp2(-i*.35); }
   let dim = saturate(s.a);
-  var c = s.rgb+halo*.045*dim;
+  var c = s.rgb+textureSampleLevel(beam,smp,v.uv,0).rgb+halo*.045*dim;
   let q = v.uv-.5; c *= 1.0-dot(q,q)*.45*dim;
   // Eyes in the dark: gentle shoulder, colours thin out toward black.
   let y = dot(c,vec3f(.35,.5,.15));
@@ -366,7 +379,6 @@ export function createScene(engine, canvas) {
   context.configure({ device, format, alphaMode: 'opaque' })
   const hdr = 'rgba16float', samples = 4
   const over = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } }
-  const add = { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } }
   const bindLayout = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: 3, buffer: { type: 'read-only-storage' } },
     { binding: 1, visibility: 3, sampler: {} },
@@ -374,15 +386,15 @@ export function createScene(engine, canvas) {
     { binding: 5, visibility: 2, sampler: {} },
   ] })
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
-  const make = (code, label, { blend, depthWrite = true, compare = 'less-equal', cull = 'none' } = {}) => {
+  const make = (code, label, { blend, cull = 'none', flat = false } = {}) => {
     const module = device.createShaderModule({ label, code })
     return device.createRenderPipelineAsync({ label, layout, vertex: { module, entryPoint: 'vs' },
       fragment: { module, entryPoint: 'fs', targets: [{ format: hdr, blend }] },
-      primitive: { cullMode: cull }, multisample: { count: samples },
-      depthStencil: { format: 'depth32float', depthWriteEnabled: depthWrite, depthCompare: compare } })
+      primitive: { cullMode: cull }, ...!flat && { multisample: { count: samples },
+        depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' } } })
   }
   const ready = Promise.all([make(roomCode, 'Room'), make(paperCode, 'Paper'), make(toolCode, 'Tools', { blend: over, cull: 'front' }),
-    make(headCode, 'Enlarger', { blend: over }), make(beamCode, 'Beam', { blend: add, depthWrite: false, compare: 'always' })])
+    make(headCode, 'Enlarger', { blend: over }), make(beamCode, 'Beam', { flat: true })])
   const postModule = device.createShaderModule({ code: postCode })
   const post = device.createRenderPipeline({ layout: 'auto', vertex: { module: postModule, entryPoint: 'vs' }, fragment: { module: postModule, entryPoint: 'fs', targets: [{ format }] } })
   const fine = device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8 })
@@ -400,6 +412,8 @@ export function createScene(engine, canvas) {
       depth: device.createTexture({ size: [w, h], format: 'depth32float', sampleCount: samples, usage: attach }),
       flat: device.createTexture({ size: [w, h], format: hdr, usage: attach | GPUTextureUsage.TEXTURE_BINDING }),
     }
+    // Lit air has no fine detail. Half the resolution is plenty.
+    targets.beam = device.createTexture({ size: [Math.ceil(w / 2), Math.ceil(h / 2)], format: hdr, usage: attach | GPUTextureUsage.TEXTURE_BINDING })
     bloom = kit.texture(Math.max(1, w >> 1), Math.max(1, h >> 1), { mips: 7 })
   }
 
@@ -469,13 +483,15 @@ export function createScene(engine, canvas) {
         .map(({ t, i }) => ({ i, d: Math.hypot(t.x - l.eye[0], t.y - l.eye[1], t.z - l.eye[2]) })).sort((a, b) => b.d - a.d)
       for (const { i } of order) pass.draw(36, 1, 0, i)
     }
-    if (room.lamp > .01 && haze > 0) { pass.setPipeline(beamP); pass.draw(3) }
     pass.end()
+    const air = encoder.beginRenderPass({ colorAttachments: [{ view: targets.beam.createView(), loadOp: 'clear', storeOp: 'store' }] })
+    if (room.lamp > .01 && haze > 0) { air.setBindGroup(0, group); air.setPipeline(beamP); air.draw(3) }
+    air.end()
     kit.compute(encoder, 'Reduce', kit.reduceCode, [targets.flat, kit.level(bloom, 0), kit.linear], bloom.width, bloom.height)
     kit.buildMips(encoder, bloom)
     const last = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] })
     last.setPipeline(post)
-    last.setBindGroup(0, device.createBindGroup({ layout: post.getBindGroupLayout(0), entries: [targets.flat.createView(), kit.linear, bloom.createView()].map((resource, binding) => ({ binding, resource })) }))
+    last.setBindGroup(0, device.createBindGroup({ layout: post.getBindGroupLayout(0), entries: [targets.flat.createView(), kit.linear, bloom.createView(), targets.beam.createView()].map((resource, binding) => ({ binding, resource })) }))
     last.draw(3); last.end()
     device.queue.submit([encoder.finish()])
     return true

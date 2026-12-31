@@ -128,7 +128,11 @@ const erf = x => {
 }
 
 // Inhibitor released by a developing layer (row) holds back a layer (column).
-export const couplers = [[.336, .353, .302], [.154, .319, .353], [.168, .226, .273]]
+const couplers = [[.336, .353, .302], [.154, .319, .353], [.168, .226, .273]]
+// In slide film the inhibitors act while the silver negative forms, which is
+// the part of the maximum density missing from the dyes.
+const slideCouplers = k => [[.12, .12, .06], [.08, .08, .06], [.06, .06, .06]].map(r => r.map(v => v * k))
+const slideStrength = { fujifilm_velvia_100: .9, fujifilm_provia_100f: 1.3 }
 const speck = { area: .2, layer: [1.6, 1.6, 3.2], sub: [2, 1, .5], uniform: [.97, .99, .97], base: .03 }
 
 export function prepareFilm(profile) {
@@ -154,11 +158,15 @@ export function prepareFilm(profile) {
   const size = data.log_exposure.length
   const floor = L.map(c => Math.min(...data.density_curves.map(r => r[c])))
   const curve = data.density_curves.map(r => r.map((v, c) => Math.max(0, v - floor[c])))
+  const reversal = profile.info?.type === 'positive'
+  const matrix = reversal ? slideCouplers(slideStrength[profile.info.stock] ?? 1) : couplers
+  const top = L.map(c => Math.max(...curve.map(r => r[c])))
+  const silver = reversal ? curve.map(r => r.map((v, c) => top[c] - v)) : curve
   // Published curves already include the inhibitors. Undo them for a grey
   // ramp, so a grey exposure returns exactly to the published density.
   const before = Array.from({ length: size }, () => [0, 0, 0])
   for (const c of L) {
-    const shifted = data.log_exposure.map((h, i) => h - L.reduce((t, k) => t + curve[i][k] * couplers[k][c], 0))
+    const shifted = data.log_exposure.map((h, i) => h - L.reduce((t, k) => t + silver[i][k] * matrix[k][c], 0))
     let j = 0
     for (let i = 0; i < size; i++) {
       const h = data.log_exposure[i]
@@ -180,7 +188,7 @@ export function prepareFilm(profile) {
   }))
   const curves = new Float32Array(size * 12)
   for (let i = 0; i < size; i++) for (const c of L) {
-    curves[i * 12 + c] = curve[i][c]
+    curves[i * 12 + c] = silver[i][c]
     curves[i * 12 + 4 + c] = before[i][c]
     curves[i * 12 + 8 + c] = grain[i][c]
   }
@@ -190,7 +198,8 @@ export function prepareFilm(profile) {
   const base = data.base_density.map(v => v ?? 0)
   const halation = { strong: [.015, .005, 0], weak: [.08, .02, 0], no: [.3, .1, .015] }[profile.info?.antihalation ?? 'strong']
   return {
-    chroma, curves, size, known, dyes, base, halation, layer, grey,
+    chroma, curves, size, known, dyes, base, halation, layer, grey, reversal, couplers: matrix,
+    clear: reversal ? top : [0, 0, 0], // density of film which saw no light
     range: [data.log_exposure[0], data.log_exposure[size - 1]],
     develop: logH => L.map(c => {
       const at = lookup({ log_exposure: data.log_exposure, density_curves: curve }, c, logH[c])
@@ -199,7 +208,7 @@ export function prepareFilm(profile) {
     // Per-pixel chemistry without diffusion, for calibration and tests.
     couple(logH) {
       const d = this.develop(logH)
-      const held = L.map(c => logH[c] - d.reduce((t, v, k) => t + v * couplers[k][c], 0))
+      const held = L.map(c => logH[c] - d.reduce((t, v, k) => t + (reversal ? top[k] - v : v) * matrix[k][c], 0))
       return L.map(c => lookup({ log_exposure: data.log_exposure, density_curves: before }, c, held[c]))
     },
     expose(rgb) {
@@ -223,9 +232,11 @@ export function preparePaper(profile) {
   const develop = logH => L.map(c => Math.max(0, lookup(data, c, logH[c])))
   const seen = (w, d) => L.map(k => over(i => known[i]
     ? w[k][i] * 10 ** -(base[i] + dyes[i][0] * d[0] + dyes[i][1] * d[1] + dyes[i][2] * d[2]) : 0))
-  const white = seen(printWeights, develop([-9, -9, -9]))
+  // Reversal paper is white where it got the most light, not the least.
+  const reversal = profile.info?.type === 'positive'
+  const white = seen(printWeights, develop(Array(3).fill(reversal ? 9 : -9)))
   const gain = .955 / (white[0] * luma[0] + white[1] * luma[1] + white[2] * luma[2])
-  return { data, size, sensitivity, dyes, base, known, curves, develop, gain,
+  return { data, size, sensitivity, reversal, dyes, base, known, curves, develop, gain,
     range: [data.log_exposure[0], data.log_exposure[size - 1]],
     view: d => seen(printWeights, d).map(v => v * gain) }
 }
@@ -239,25 +250,33 @@ export function paperExposure(film, paper, density, head) {
 // Find the yellow and magenta pack and lamp level which print a photographed
 // 18.4% grey card as a neutral 18.4% grey.
 export function neutralPack(film, paper, filters = dichroics) {
+  // First the exposure of each layer which prints the grey card neutral.
+  // Starting where every layer responds, this works for any curve.
+  const seen = aim => paper.view(paper.develop(aim)).map(v => Math.log(Math.max(1e-6, v) / .184))
+  const scan = Array.from({ length: 141 }, (_, i) => paper.develop(Array(3).fill(-3 + i * .05)))
+  const solve = (of, x, reach, low, high) => {
+    for (let n = 0; n < 60; n++) {
+      const r = of(x), h = 1e-3
+      if (Math.max(...r.map(Math.abs)) < 1e-8) break
+      const cols = L.map(k => of(x.map((v, i) => i === k ? v + h : v)).map((v, i) => (v - r[i]) / h))
+      const step = multiply(invert(L.map(k => cols.map(q => q[k]))), r)
+      if (!step.every(Number.isFinite)) break
+      const damp = Math.min(1, ...step.map((v, i) => reach[i] / Math.abs(v)))
+      x = x.map((v, i) => clamp(v - step[i] * damp, low[i], high[i]))
+    }
+    return x
+  }
+  const start = L.map(c => {
+    const top = Math.max(...scan.map(d => d[c])), i = scan.findIndex(d => paper.reversal ? d[c] < top * .4 : d[c] > top * .4)
+    return -3 + i * .05
+  })
+  const aim = solve(seen, start, [.3, .3, .3], [-3, -3, -3], [4, 4, 4])
+  // Then the light and the filters which give that exposure.
   const card = film.couple([0, 0, 0])
-  let [e, m, y] = [0, 50, 50]
-  const residual = (e, m, y) => {
-    const raw = paperExposure(film, paper, card, headTransmission([0, m, y], filters))
-    const print = paper.view(paper.develop(raw.map(v => Math.log10(v) + e)))
-    return print.map(v => Math.log(Math.max(1e-6, v) / .184))
-  }
-  const first = paperExposure(film, paper, card, headTransmission([0, m, y], filters))
-  e = -L.reduce((t, c) => t + Math.log10(first[c]) / 3, 0)
-  for (let n = 0; n < 40; n++) {
-    const r = residual(e, m, y)
-    if (Math.max(...r.map(Math.abs)) < 1e-7) break
-    const h = 1e-3
-    const cols = [residual(e + h, m, y), residual(e, m + h, y), residual(e, m, y + h)].map(q => q.map((v, k) => (v - r[k]) / h))
-    const step = multiply(invert(L.map(k => cols.map(q => q[k]))), r)
-    const damp = Math.min(1, .4 / Math.abs(step[0]), 25 / Math.abs(step[1]), 25 / Math.abs(step[2]))
-    e -= step[0] * damp; m = clamp(m - step[1] * damp, -60, 230); y = clamp(y - step[2] * damp, -60, 230)
-  }
-  return { gain: 10 ** e, pack: [0, m, y], residual: residual(e, m, y) }
+  const [e, m, y] = solve(([e, m, y]) => paperExposure(film, paper, card, headTransmission([0, m, y], filters)).map((v, c) => Math.log10(v) + e - aim[c]),
+    [0, 50, 50], [3, 40, 40], [-20, -60, -60], [20, 230, 230])
+  const print = paperExposure(film, paper, card, headTransmission([0, m, y], filters)).map(v => Math.log10(v) + e)
+  return { gain: 10 ** e, pack: [0, m, y], residual: seen(print) }
 }
 
 const profiles = new Map()

@@ -39,6 +39,13 @@ export function createKit(device) {
     pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8))
     pass.end()
   }
+  // Compile without blocking, so the first exposure does not stall the hand.
+  const warm = list => Promise.all(list.map(async ([label, code]) => {
+    if (cache.has(code)) return
+    const module = device.createShaderModule({ label, code })
+    const p = await device.createComputePipelineAsync({ label, layout: 'auto', compute: { module, entryPoint: 'main' } })
+    if (!cache.has(code)) cache.set(code, p)
+  }))
   function texture(width, height, { format = 'rgba16float', mips = 1, label, usage = 0 } = {}) {
     return device.createTexture({
       label, size: [width, height], format, mipLevelCount: mips,
@@ -108,7 +115,7 @@ export function createKit(device) {
     compute(encoder, 'Blur y', blurCode(1), [a, b, u], a.width, a.height)
     return b
   }
-  return { reduceCode, device, linear, compute, texture, buffer, uniform, level, buildMips, blur, pipeline }
+  return { warm, reduceCode, device, linear, compute, texture, buffer, uniform, level, buildMips, blur, pipeline }
 }
 export const mipCount = (w, h) => 1 + Math.floor(Math.log2(Math.max(w, h)))
 export function halfFloats(values) {

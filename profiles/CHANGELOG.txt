@@ -15,3 +15,20 @@ published order of the upstream method (spectral upsampling, film layers,
 scattering, halation, DIR couplers, grain, enlarger, paper, viewing) and
 uses its published emulsion constants. The code was written for this
 project; the upstream renderer is not included.
+
+Reversal papers, made for this project
+kodak_radiance_iii.json, kodak_radiance_iii_copy.json and
+kodak_radiance_iii_hc.json do not come from spektrafilm. They were read from
+the printed curves in Kodak publications E-1766 (Ektachrome Radiance III
+Paper), E-2410 (Radiance III Copy Paper) and E-2411 (Radiance III HC Copy
+Paper), February 2003: characteristic curves, spectral sensitivity and
+spectral dye density.
+Steps and assumptions:
+- The Status A densities were turned into amounts of the three dyes, with the
+  Status A filters taken as bands of 14 nm standard deviation around 440, 535
+  and 625 nm. The lowest density of each curve became the paper base, joined
+  by straight lines between those wavelengths.
+- Dye densities are printed for 400 to 700 nm. Below, they keep the value at
+  400 nm; above, they fall off as at 695 nm.
+- E-2410 refers to the same dye set as E-1766, whose curves are used for both.
+- Sensitivities beyond the ends of the printed lines go on in a straight line.

@@ -1,5 +1,7 @@
 // How hands, paper and tools move. A fixed 240 Hz step keeps the feel, and the
 // exposure, independent of display refresh. Lengths are paper widths.
+import { anchorIndex, flatSheet, makeRoom } from './geometry.js'
+import { overlaps } from './optics.js'
 export const stepMS = 1000 / 240
 const h = stepMS / 1000
 const cross = (ax, ay, bx, by) => ax * by - ay * bx
@@ -18,16 +20,18 @@ export function sway(t, seed) {
   return [a, b]
 }
 
-// How quickly each tool follows the hand, and how high it is held at first.
+// How quickly each tool follows the hand, how high it is held at first, and
+// how far it can be enlarged.
 const handling = [
-  { rate: 19, hover: .36 }, { rate: 18, hover: .52 }, { rate: 27, hover: .36 }, { rate: 26, hover: .40 },
-  { rate: 22, hover: 0 }, { rate: 17, hover: 0 }, { rate: 21, hover: .42 },
+  { rate: 19, hover: .36, grow: 6 }, { rate: 18, hover: .52, grow: 6 }, { rate: 27, hover: .36, grow: 6 }, { rate: 26, hover: .40, grow: 6 },
+  { rate: 22, hover: 0, grow: 6 }, { rate: 17, hover: 0, grow: 6 }, { rate: 21, hover: .42, grow: 2.4 },
 ]
 
 export class Motion {
   constructor(shapes) {
     this.shapes = shapes
     this.time = 0
+    this.ceiling = 1.2 // just below the lens; it moves with the enlarger head
     this.optics = { zoom: .93, focus: 0 }
     this.aim = { zoom: .93, focus: 0 }
     this.speed = { zoom: 0, focus: 0 }
@@ -50,13 +54,19 @@ export class Motion {
     this.still = false
   }
   clearPaper() {
-    this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, bend: [1, 1, 0, 0], lift: [0, 0], vb: [0, 0] }
+    this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, bend: [...flatSheet], lift: Array(9).fill(0), vb: Array(9).fill(0) }
     this.still = false
   }
   over(x, y) { return Math.abs(x) < .64 && Math.abs(y) < .5 / this.aspect + .14 }
 
+  // Any part of a tool above the sheet counts, however far out its centre is.
+  covers(i, at = this.tools[i]) {
+    const p = this.paper, [x, y] = turn(-p.angle, at.x - p.x, at.y - p.y)
+    return overlaps({ x, y, angle: at.angle - p.angle, scale: at.scale }, this.shapes[i], .52, .5 / this.aspect + .02)
+  }
+
   grabTool(i, x, y) {
-    const t = this.tools[i], [lx, ly] = turn(-t.angle, x - t.x, y - t.y)
+    const t = this.tools[i], [lx, ly] = turn(-t.angle, (x - t.x) / t.scale, (y - t.y) / t.scale)
     this.held = { tool: i, lx, ly, x, y }
     this.still = false
   }
@@ -70,19 +80,31 @@ export class Motion {
     this.held = { paper: true, lx, ly, x, y, fx: x, fy: y, vx: 0, vy: 0 }
     this.still = false
   }
+  // Every corner and edge keeps its own curl. The sheet has one tilt.
   grabEdge(anchor, tilt) {
-    const p = this.paper
-    if (p.bend[0] !== anchor[0] || p.bend[1] !== anchor[1]) { p.bend = [...anchor, 0, 0]; p.lift = [0, 0]; p.vb = [0, 0] }
-    this.held = { edge: true, tilt, from: tilt ? p.lift[1] : p.lift[0] }
+    const p = this.paper, i = tilt ? 8 : anchorIndex(anchor)
+    if (tilt && (p.bend[9] !== anchor[0] || p.bend[10] !== anchor[1])) { p.bend.splice(8, 3, 0, ...anchor); p.lift[8] = p.vb[8] = 0 }
+    this.held = { edge: true, bend: i, from: p.lift[i] }
     this.still = false
   }
   pull(amount) {
     const q = this.held, p = this.paper
-    p.lift = q.tilt ? [0, limit(q.from + amount, 0, 1)] : [limit(q.from + amount, 0, 1), 0]
+    p.lift[q.bend] = limit(q.from + amount, 0, 1)
+    if (q.bend < 8) p.lift = makeRoom(p.lift, q.bend, this.aspect)
     this.still = false
   }
-  point(x, y) { if (this.held) { this.held.x = x; this.held.y = y } }
-  release() {
+  flatten() { this.paper.lift.fill(0); this.still = false }
+  // Where the hand is. A tool in the air is held on the line of sight through
+  // the pointer: (x, y) at height z, and (dx, dy) further for each unit of
+  // height. So it stays under the pointer while it rises or comes down. `on`
+  // says that the pointer is over the sheet, wherever the tool itself is.
+  point(x, y, z = 0, dx = 0, dy = 0, on = false) { if (this.held) Object.assign(this.held, { x, y, z, dx, dy, on }) }
+  range(i, scale) {
+    const wide = this.shapes[i].reach * Math.max(0, scale - 1)
+    return [1.1 + wide, -.85 - wide, .95 + .5 / this.aspect + wide]
+  }
+  // spot: where the pointer meets the board, to put the tool down right there.
+  release(spot) {
     const q = this.held
     this.held = null
     this.still = false
@@ -92,11 +114,22 @@ export class Motion {
     const t = this.tools[q.tool]
     if (q.hand) { Object.assign(t.goal, this.home(6)); t.height = 0; return }
     // Over the paper a tool stays at its height. Elsewhere it is put down.
-    t.goal.x = limit(t.x + t.vx * .04, -1.1, 1.1); t.goal.y = limit(t.y + t.vy * .04, -.85, .95 + .5 / this.aspect)
-    if (!this.over(t.goal.x, t.goal.y)) t.height = 0
+    const [side, back, front] = this.range(q.tool, t.scale)
+    t.goal.x = limit(t.x + t.vx * .04, -side, side); t.goal.y = limit(t.y + t.vy * .04, back, front)
+    if (q.on || this.over(t.goal.x, t.goal.y) || this.covers(q.tool, t.goal)) return
+    t.height = 0
+    if (!spot) return
+    const [ox, oy] = turn(t.angle, q.lx * t.scale, q.ly * t.scale)
+    t.goal.x = limit(spot[0] - ox, -side, side); t.goal.y = limit(spot[1] - oy, back, front)
   }
-  setHeight(i, z) { const t = this.tools[i]; t.height = t.hover = limit(z, 0, 1.2); this.still = false }
-  resize(i, factor) { const g = this.tools[i].goal; g.scale = limit(g.scale * factor, .35, 2.4); this.still = false }
+  setHeight(i, z) { const t = this.tools[i]; t.height = t.hover = limit(z, 0, this.ceiling); this.still = false }
+  setCeiling(z) { if (Math.abs(z - this.ceiling) > 1e-6) { this.ceiling = z; this.still = false } }
+  resize(i, factor) {
+    const t = this.tools[i], g = t.goal
+    g.scale = limit(g.scale * factor, .35, handling[i].grow); this.still = false
+    // Grown out over the sheet, it is held above it like any other tool.
+    if (!t.height && this.covers(i, g)) t.height = t.hover
+  }
   rotate(i, a) { this.tools[i].goal.angle += a; this.still = false }
   nudgeTool(i, dx, dy) { const g = this.tools[i].goal; g.x += dx; g.y += dy; this.still = false }
   nudgePaper(dx, dy, a = 0) {
@@ -120,8 +153,10 @@ export class Motion {
       const held = q?.tool === i, g = t.goal, rate = handling[i].rate
       if (held) {
         const [sx, sy] = sway(this.time, t.seed), [ox, oy] = turn(t.angle, q.lx * t.scale, q.ly * t.scale)
-        g.x = q.x + sx - ox; g.y = q.y + sy - oy
-        if (!t.height && t.hover && this.over(q.x, q.y)) t.height = t.hover
+        const up = t.z - (q.z ?? t.z), dx = q.dx ?? 0, dy = q.dy ?? 0
+        g.x = q.x + dx * up + sx - ox; g.y = q.y + dy * up + sy - oy
+        if (!q.hand) { const [side, back, front] = this.range(i, t.scale); g.x = limit(g.x, -side, side); g.y = limit(g.y, back, front) }
+        if (!t.height && t.hover && (q.on || this.over(q.x, q.y) || !q.hand && this.covers(i))) t.height = t.hover
       }
       // An arm has a top speed, so a distant tool sweeps in instead of jumping.
       const reach = Math.hypot(g.x - t.x, g.y - t.y), k = Math.min(1, .3 / Math.max(1e-9, reach))
@@ -135,9 +170,10 @@ export class Motion {
       }
       [t.angle, t.va] = settle(t.angle, t.va, g.angle, held ? 15 : 20);
       [t.scale, t.vs] = settle(t.scale, t.vs, g.scale, 18)
-      const z = t.height + (held && !q.hand ? (t.height ? .008 : .035) : 0);
+      const was = t.z, z = Math.min(this.ceiling, t.height + (held && !q.hand ? (t.height ? .008 : .035) : 0));
       [t.z, t.vz] = settle(t.z, t.vz, z, held ? 13 : 10)
       if (t.z < 0) { t.z = 0; t.vz = 0 }
+      if (held) { t.x += (q.dx ?? 0) * (t.z - was); t.y += (q.dy ?? 0) * (t.z - was) }
       near(reach, Math.hypot(t.vx, t.vy)); near(t.angle - g.angle, t.va); near(t.z - z, t.vz); near(t.scale - g.scale, t.vs)
     })
 
@@ -160,14 +196,13 @@ export class Motion {
         near(p[key] - p.goal[key], p[v])
       }
     }
-    for (const i of [0, 1]) {
-      let [v, s] = settle(p.bend[2 + i], p.vb[i], p.lift[i], q?.edge ? 21 : 12)
-      if (v < 1e-5 && p.lift[i] === 0) v = s = 0
-      p.bend[2 + i] = v; p.vb[i] = s
-      near(v - p.lift[i], s)
-    }
-    // The geometry blends one bend at a time.
-    if (p.bend[2] && p.bend[3]) { if (p.lift[1] > p.lift[0]) p.bend[2] = 0; else p.bend[3] = 0 }
+    p.lift.forEach((goal, i) => {
+      if (!goal && !p.bend[i] && !p.vb[i]) return
+      let [v, s] = settle(p.bend[i], p.vb[i], goal, q?.edge ? 21 : 12)
+      if (v < 1e-5 && goal === 0) v = s = 0
+      p.bend[i] = v; p.vb[i] = s
+      near(v - goal, s)
+    })
     this.cache = null
     if (!energy) this.still = true
     return true

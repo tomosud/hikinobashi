@@ -34,10 +34,56 @@ test('a tool rises over the paper, keeps its height there, and lies down elsewhe
   m.grabTool(2, t.x, t.y); m.point(.95, 0); run(m, 2); m.release(); run(m, 3)
   assert.equal(t.z < 1e-4, true)
 })
+test('a tool stays on the line of sight while it rises', () => {
+  const m = new Motion(shapes), t = m.tools[0], x = t.x + .1, y = t.y + .05
+  m.grabTool(0, x, y)
+  // The eye looks down at an angle: each unit of height comes .9 closer.
+  m.point(x, y, t.z, 0, .9, true)
+  let far = 0
+  for (let i = 0; i < 480; i++) {
+    m.step()
+    const c = Math.cos(t.angle), s = Math.sin(t.angle)
+    far = Math.max(far, Math.hypot(t.x + c * .1 - s * .05 - x, t.y + s * .1 + c * .05 - y - .9 * t.z))
+  }
+  assert.ok(t.z > .3, String(t.z)); assert.ok(far < .012, String(far))
+})
+test('taking hold of a resized or turned tool does not move it', () => {
+  for (const scale of [.4, 1, 3, 6]) {
+    const m = new Motion(shapes), t = m.tools[0]
+    m.resize(0, scale); m.rotate(0, .7); run(m, 2)
+    const x = t.x, y = t.y
+    m.grabTool(0, x + .13 * scale, y - .09 * scale); run(m, 1)
+    assert.ok(Math.hypot(t.x - x, t.y - y) < .006, `${scale}: ${t.x - x} ${t.y - y}`)
+  }
+})
+test('a tool let go beside the paper lies down under the pointer', () => {
+  const m = new Motion(shapes), t = m.tools[2]
+  m.grabTool(2, t.x, t.y); m.point(0, 0); run(m, 1)
+  m.point(.95, .3, t.z, 0, .9); run(m, 1); m.release([.95, -.05]); run(m, 3)
+  assert.ok(t.z < 1e-3 && Math.hypot(t.x - .95, t.y + .05) < .01, `${t.x} ${t.y} ${t.z}`)
+})
 test('a held tool is never perfectly still and moves less than a millimetre', () => {
   const m = new Motion(shapes)
   m.grabTool(0, -.86, -.2); m.point(0, 0); run(m, 2)
   let low = 1, high = -1
   for (let i = 0; i < 480; i++) { m.step(); low = Math.min(low, m.tools[0].x); high = Math.max(high, m.tools[0].x) }
   assert.ok(high - low > .0008 && high - low < .006, String(high - low))
+})
+test('a tool rises to just below the lens and comes down with it', () => {
+  const m = new Motion(shapes), t = m.tools[0]
+  m.setCeiling(1.6); m.grabTool(0, t.x, t.y); m.point(0, 0); run(m, 1)
+  m.setHeight(0, 9); run(m, 2)
+  assert.ok(Math.abs(t.z - 1.6) < 1e-3, String(t.z))
+  m.setCeiling(1.1); run(m, 2)
+  assert.ok(Math.abs(t.z - 1.1) < 1e-3, String(t.z))
+})
+test('a large card stays up while any part of it is over the paper', () => {
+  const m = new Motion(shapes), t = m.tools[0]
+  m.resize(0, 100); run(m, 2)
+  assert.equal(t.scale > 5.99 && t.scale <= 6.001, true)
+  assert.ok(t.z > .3, 'grown over the sheet it is held above it')
+  m.grabTool(0, t.x, t.y); m.point(-1.2, 0); run(m, 2); m.release(); run(m, 2)
+  assert.ok(t.z > .3 && Math.abs(t.x + 1.2) < .01, `${t.x} ${t.z}`)
+  m.grabTool(0, t.x, t.y); m.point(-1.7, 0); run(m, 2); m.release(); run(m, 3)
+  assert.ok(t.z < 1e-3, String(t.z))
 })

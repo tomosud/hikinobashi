@@ -1,3 +1,6 @@
+import { ask } from './controls.js'
+import { zip } from './zip.js'
+
 // Keep full-resolution blobs out of gallery queries. The two stores are
 // always changed together, including on a quota failure.
 const $ = id => document.getElementById(id)
@@ -18,6 +21,7 @@ async function query(store,method,...args){
     req.onerror=()=>reject(req.error)
   })
 }
+// With a blob, store one new print. Without, remove a list of them.
 async function write(meta,blob){
   const database=await db
   return new Promise((resolve,reject)=>{
@@ -28,21 +32,21 @@ async function write(meta,blob){
     if(blob){
       prints.add(meta)
       files.add(blob,meta.id)
-    }else{
-      prints.delete(meta.id)
-      files.delete(meta.id)
+    }else for(const m of meta){
+      prints.delete(m.id)
+      files.delete(m.id)
     }
   })
 }
 export function download(blob,label){
   const a=document.createElement('a')
   a.href=URL.createObjectURL(blob)
-  a.download=label+'.png'
+  a.download=label+(blob.type==='application/zip'?'.zip':'.png')
   a.click()
-  setTimeout(()=>URL.revokeObjectURL(a.href),30000)
+  setTimeout(()=>URL.revokeObjectURL(a.href),120000)
 }
 
-let rows=[], picked=[], revision=0, zoom=1, x=0,y=0
+let rows=[], picked=[], working=false, revision=0, zoom=1, x=0,y=0
 const previewURLs=[], fullURLs=[]
 const viewer=$('viewer'), grid=$('grid'), compare=$('compare')
 function release(list){for(const url of list)URL.revokeObjectURL(url);list.length=0}
@@ -53,7 +57,7 @@ function element(type,text,className){
   if(className)el.className=className
   return el
 }
-const description=m=>(m.test?'Strip':'Print')+' · '+m.seconds.toFixed(1)+' s · '+(m.color?'Color':'B&W')
+const description=m=>(m.test?'Strip':'Print')+' · '+Number(m.seconds.toFixed(2))+' s · '+(m.color?'Color':'B&W')
 function thumbnail(m){
   const img=element('img')
   img.src=m.url
@@ -67,11 +71,15 @@ function button(title,callback){
   return b
 }
 function selection(){
-  $('compareBtn').disabled=!picked.length
-  $('compareBtn').textContent=picked.length?'Compare '+picked.length:'Compare'
+  const n=picked.length
+  $('compareBtn').disabled=!n||n>4
+  $('compareBtn').textContent=n?'Compare '+n:'Compare'
+  $('compareBtn').title=n>4?'Up to four prints at a time':''
+  $('downloadPrints').disabled=$('deletePrints').disabled=working||!rows.length
+  if(!working)$('downloadPrints').textContent='Download '+(n||'all')
+  $('deletePrints').textContent='Delete '+(n||'all')
   for(const input of grid.querySelectorAll('input')){
     input.checked=picked.includes(input.value)
-    input.disabled=!input.checked&&picked.length>=4
   }
 }
 function render(){
@@ -103,16 +111,7 @@ function render(){
     info.title=m.name
     const controls=element('div',null,'row')
     controls.append(button('PNG',async()=>download(await query('files','get',m.id),'Hikinobashi-'+m.created)),
-      button('Delete',async()=>{
-        if(!confirm('Delete this saved print from this browser?'))return
-        try{
-          await write(m)
-          URL.revokeObjectURL(m.url)
-          rows=rows.filter(r=>r!==m)
-          picked=picked.filter(id=>id!==m.id)
-          render()
-        }catch{alert('Could not delete this print.')}
-      }))
+      button('Delete',()=>remove([m])))
     card.append(image,label,info,element('small',new Date(m.created).toLocaleString()),controls)
     grid.append(card)
   }
@@ -144,6 +143,83 @@ export async function archive(blob,meta){
   render()
 }
 
+// ---- Many prints at once ---------------------------------------------------
+const chosen=()=>picked.length?rows.filter(m=>picked.includes(m.id)):[...rows]
+const two=v=>String(v).padStart(2,'0')
+function stamp(t){
+  const d=new Date(t)
+  return d.getFullYear()+'-'+two(d.getMonth()+1)+'-'+two(d.getDate())+' '+two(d.getHours())+two(d.getMinutes())+two(d.getSeconds())
+}
+async function save(list){
+  if(working||!list.length)return false
+  working=true;selection()
+  try{
+    const old=[...list].sort((a,b)=>a.created-b.created), digits=String(old.length).length
+    const files=old.map((m,i)=>({
+      name:'Hikinobashi '+stamp(m.created)+' '+String(i+1).padStart(digits,'0')+'.png',
+      date:new Date(m.created),
+      read:async()=>await query('files','get',m.id)??Promise.reject(Error('A print has no stored file')),
+    }))
+    const step=i=>{$('downloadPrints').textContent='Packing '+(i+1)+' of '+files.length}
+    let part=0
+    for await(const {blob} of zip(files,{step}))download(blob,'Hikinobashi prints '+stamp(Date.now())+(++part>1?' part '+part:''))
+    return true
+  }catch(error){
+    console.error(error)
+    alert('Could not pack these prints. Nothing was deleted. Try fewer at a time.')
+    return false
+  }finally{working=false;selection()}
+}
+
+// Deleting asks first, and wants a typed word before the whole collection
+// goes. Even then the files stay in storage while Undo is offered. Leaving the
+// page in that time keeps the prints.
+let leaving=null
+async function commit(){
+  if(!leaving)return
+  const {list,timer}=leaving
+  clearTimeout(timer);leaving=null;$('undo').hidden=true
+  try{await write(list);for(const m of list)URL.revokeObjectURL(m.url)}
+  catch(error){console.error(error);restore(list);alert('Could not delete these prints. They are still here.')}
+}
+function restore(list){
+  rows=[...rows,...list].sort((a,b)=>b.created-a.created)
+  render()
+}
+async function remove(list){
+  if(working||!list.length)return
+  const every=list.length===rows.length&&rows.length>1, dialog=$('remove'), word=dialog.querySelector('input'), go=dialog.querySelector('.danger')
+  const count=list.length===1?'this print':every?'all '+list.length+' prints':list.length+' prints'
+  dialog.querySelector('h2').textContent='Delete '+count+'?'
+  dialog.querySelector('p').textContent=(list.length===1?'It exists':'They exist')+' only in this browser. Undo is offered for 20 seconds, then '+(list.length===1?'it is':'they are')+' gone for good.'
+  $('removeWord').hidden=!every
+  word.value='';go.disabled=every;go.textContent='Delete '+(list.length===1?'print':list.length+' prints')
+  word.oninput=()=>{go.disabled=word.value.trim()!=='DELETE'}
+  const answer=await ask(dialog)
+  if(answer==='save'){
+    // Come back to the question; a started download is not yet a saved file.
+    if(await save(list))remove(list)
+    return
+  }
+  if(answer!=='delete'||(every&&word.value.trim()!=='DELETE'))return
+  await commit()
+  rows=rows.filter(m=>!list.includes(m))
+  picked=picked.filter(id=>!list.some(m=>m.id===id))
+  leaving={list,timer:setTimeout(commit,20000)}
+  $('undo').hidden=false
+  $('undo').firstElementChild.textContent=list.length===1?'Print deleted':list.length+' prints deleted'
+  render()
+}
+$('undo').querySelector('button').onclick=()=>{
+  if(!leaving)return
+  clearTimeout(leaving.timer)
+  const {list}=leaving
+  leaving=null;$('undo').hidden=true
+  restore(list)
+}
+$('downloadPrints').onclick=()=>save(chosen())
+$('deletePrints').onclick=()=>remove(chosen())
+
 function transform(){
   for(const img of compare.querySelectorAll('img'))
     img.style.transform='translate('+x*100+'%,'+y*100+'%) scale('+zoom+')'
@@ -158,6 +234,7 @@ function show(full=false){
   $('collection').hidden=full
   compare.hidden=!full
   $('compareBtn').hidden=full
+  $('downloadPrints').hidden=$('deletePrints').hidden=full
   $('allPrints').hidden=$('fitPrints').hidden=!full
   selection()
   if(!full)return
@@ -188,7 +265,7 @@ compare.onwheel=e=>{
   if(!target)return
   e.preventDefault()
   const r=target.getBoundingClientRect()
-  const next=Math.max(1,Math.min(12,zoom*Math.exp(-e.deltaY*.0018)))
+  const next=Math.max(1,Math.min(40,zoom*Math.exp(-e.deltaY*.0018)))
   x+=(e.clientX/r.width-r.left/r.width-.5-x)*(1-next/zoom)
   y+=((e.clientY-r.top)/r.height-.5-y)*(1-next/zoom)
   zoom=next

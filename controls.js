@@ -85,3 +85,13 @@ export function colorPad(host, change) {
   }
   return { set }
 }
+
+// Resolves to the value of the button pressed; Escape means cancel.
+export function ask(dialog) {
+  return new Promise(resolve => {
+    dialog.returnValue = 'cancel'
+    dialog.querySelectorAll('.choices button').forEach(b => b.onclick = () => dialog.close(b.value))
+    dialog.onclose = () => resolve(dialog.returnValue || 'cancel')
+    dialog.showModal()
+  })
+}

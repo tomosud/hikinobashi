@@ -40,11 +40,14 @@ const bones = [
   [-.04, .095, -.092, .046, .021, .0168], [-.092, .046, -.118, -.003, .0168, .013],
   [.004, .12, .03, .9, .042, .06],
 ]
+// A larger burning card is for covering more paper, not for a wide opening:
+// beyond its natural size the hole grows with the square root only.
+const hole = scale => .03 / Math.sqrt(Math.max(1, scale))
 // Signed distance to the outline, negative inside.
-export function outline(kind, x, y) {
+export function outline(kind, x, y, scale = 1) {
   switch (kind) {
     case 1: return box(x, y, .15, .2, .004)
-    case 2: return Math.max(box(x, y, .17, .17, .004), .03 - length2(x, y))
+    case 2: return Math.max(box(x, y, .17, .17, .004), hole(scale) - length2(x, y))
     case 3: return Math.min(length2(x, y) - .05, capsule(x, y, .045, .01, .38, .06, .0018))
     case 4: { const s = .55; const k = length2(x * s, y); return Math.min((k - .047) * (k / Math.max(1e-6, length2(x * s * s, y))), capsule(x, y, .08, .008, .4, .05, .0018)) }
     case 5: { const a = .15 / length2(.15, .24), b = .24 / length2(.15, .24); return Math.max(y - .11, Math.abs(x) * b - (y + .13) * a) }
@@ -55,17 +58,23 @@ export function outline(kind, x, y) {
 }
 
 const n = v => { const s = String(v); return /[.e]/.test(s) ? s : s + '.0' }
+// Whoever includes this supplies toolAt(i), reading from its own buffer.
 export const opticsWGSL = geometryWGSL + /* wgsl */`
 const PI = 3.14159265;
-struct Tool { a: vec4f, b: vec4f, c: vec4f, d: vec4f }  // start xyz+scale, cos sin thickness kind, end… , in the beam
-struct Frame {
-  pose: vec4f,   // paper x, y, angle, strip edge
-  bend: vec4f,
-  lens: vec4f,   // height, image width, height of the focal plane, aperture radius
-  light: vec4f,  // gain, seconds, beam strength on screen, colour
-  goal: vec4f,   // paper at the end: x, y, angle, curl or −tilt
-  tools: array<Tool,${toolSlots}>,
+struct Tool { a: vec4f, b: vec4f, c: vec4f, d: vec4f }  // start xyz+scale, cos sin thickness kind, end… , in the beam, reach
+// The tools stay in the storage buffer. Copying them into a local for each
+// pixel, to index them there, cost more than all the shading together.
+struct Pose {
+  pose: vec4f,    // paper x, y, angle, tilt
+  corners: vec4f, // curl at each corner
+  lens: vec4f,    // height, image width, height of the focal plane, aperture radius
+  light: vec4f,   // gain, seconds, beam strength on screen, colour
+  goal: vec4f,    // paper at the end of the step
+  pivot: vec4f,   // edge or corner lifted by the tilt; z: whether the sheet is bent
+  edges: vec4f,
+  goalCorners: vec4f, goalEdges: vec4f,
 }
+struct Frame { pose: Pose, tools: array<Tool,${toolSlots}> }
 fn box2(p: vec2f, h: vec2f, r: f32) -> f32 { let q = abs(p)-h+r; return length(max(q,vec2f(0)))+min(0.0,max(q.x,q.y))-r; }
 fn capsule(p: vec2f, a: vec2f, b: vec2f, ra: f32, rb: f32) -> f32 {
   let d = b-a; let t = saturate(dot(p-a,d)/dot(d,d)); return length(p-a-d*t)-mix(ra,rb,t);
@@ -80,10 +89,10 @@ fn wire(kind: i32, p: vec2f) -> f32 {
   if (kind == 3) { return capsule(p,vec2f(.045,.01),vec2f(.38,.06),.0018,.0018); }
   return capsule(p,vec2f(.08,.008),vec2f(.4,.05),.0018,.0018);
 }
-fn blade(kind: i32, p: vec2f) -> f32 {
+fn blade(kind: i32, p: vec2f, scale: f32) -> f32 {
   switch (kind) {
     case 1: { return box2(p,vec2f(.15,.2),.004); }
-    case 2: { return max(box2(p,vec2f(.17),.004),.03-length(p)); }
+    case 2: { return max(box2(p,vec2f(.17),.004),.03*inverseSqrt(max(1.0,scale))-length(p)); }
     case 3: { return length(p)-.05; }
     case 4: { let s = .55; let q = vec2f(p.x*s,p.y); let k = length(q); return (k-.047)*(k/max(1e-6,length(vec2f(q.x*s,q.y)))); }
     case 5: { return max(p.y-.11,abs(p.x)*.84799830-(p.y+.13)*.52999894); }
@@ -92,13 +101,7 @@ fn blade(kind: i32, p: vec2f) -> f32 {
     default: { return 1e3; }
   }
 }
-fn outline(kind: i32, p: vec2f) -> f32 {
-  let d = blade(kind,p);
-  if (kind == 3 || kind == 4) { return min(d,wire(kind,p)); }
-  return d;
-}
 fn boundsOf(kind: i32) -> vec4f { return array<vec4f,8>(vec4f(0),${shapes.map(s => `vec4f(${s.bounds.map(n)})`).join(',')})[kind]; }
-fn reachOf(kind: i32) -> f32 { return array<f32,8>(0.0,${shapes.map(s => n(s.reach)).join(',')})[kind]; }
 
 // Share of a round aperture hidden by a straight edge, u = -distance/radius,
 // and its integral. The latter averages an edge sweeping across the lens.
@@ -113,28 +116,30 @@ fn sweep(d0: f32, d1: f32, radius: f32) -> f32 {
   return saturate((hiddenSum(b)-hiddenSum(a))/(b-a));
 }
 // Fraction of an area light (at 'lamp', radius 'size') seen from point p.
-fn visible(p: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Frame>, skip: i32) -> f32 {
+fn visible(p: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Pose>, skip: i32) -> f32 {
   return visibleAlong(p,p,lamp,size,grain,f,skip,false);
 }
 // As above for a point which itself moves from p to e with the paper.
-fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Frame>, skip: i32, beam: bool) -> f32 {
+fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<function,Pose>, skip: i32, beam: bool) -> f32 {
   var light = 1.0;
   for (var i=0; i<${toolSlots}; i++) {
     if (i == skip) { continue; }
-    let t = (*f).tools[i]; let kind = i32(t.b.w);
+    let t = toolAt(i); let kind = i32(t.b.w);
     if (kind == 0 || (beam && t.d.z == 0.0)) { continue; }
     var blocked = 0.0;
-    for (var side=0; side<2; side++) {
-      let rise = f32(side)*t.b.z;
+    // Printing light meets both faces. For the room light, on screen only, one
+    // layer through the middle is enough.
+    for (var side=0; side<select(1,2,beam); side++) {
+      let rise = select(.5,f32(side),beam)*t.b.z;
       let h0 = (t.a.z+rise-p.z)/(lamp.z-p.z); let h1 = (t.c.z+rise-e.z)/(lamp.z-e.z);
       if (h0 < 1e-5 && h1 < 1e-5) { continue; }
       let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(lamp.xy-e.xy)*h1-t.c.xy;
       let radius = max(grain,size*.5*(max(h0,0.0)+max(h1,0.0)));
-      let reach = reachOf(kind)*max(t.a.w,t.c.w)+radius+distance(q0,q1);
+      let reach = t.d.w*max(t.a.w,t.c.w)+radius+distance(q0,q1);
       if (min(dot(q0,q0),dot(q1,q1)) > reach*reach) { continue; }
       let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x)/t.a.w;
       let r1 = vec2f(t.d.x*q1.x+t.d.y*q1.y,t.d.x*q1.y-t.d.y*q1.x)/t.c.w;
-      var share = sweep(blade(kind,r0)*t.a.w,blade(kind,r1)*t.c.w,radius);
+      var share = sweep(blade(kind,r0,t.a.w)*t.a.w,blade(kind,r1,t.c.w)*t.c.w,radius);
       if (kind == 3) { let k = .05*t.a.w/radius; share = min(share,k*k); }
       if (kind == 3 || kind == 4) {
         // A rod thinner than the penumbra hides only its own width.
@@ -149,15 +154,15 @@ fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<f
 }
 
 // Paper point: board position, height, and cosine of the local slope.
-fn onBoard(uv: vec2f, aspect: f32, f: ptr<function,Frame>) -> vec4f {
-  let s = deform(uv,aspect,(*f).bend);
+fn onBoard(uv: vec2f, aspect: f32, f: ptr<function,Pose>) -> vec4f {
+  let s = deform(uv,aspect,(*f).corners,(*f).edges,(*f).pivot.xy,(*f).pose.w);
   let c = cos((*f).pose.z); let n = sin((*f).pose.z);
   let q = (s.xy-.5)*vec2f(1.0,1.0/aspect);
   return vec4f(vec2f(c*q.x-n*q.y,n*q.x+c*q.y)+(*f).pose.xy,s.z,s.w);
 }
 struct Ray { uv: vec2f, radius: f32, gain: f32 }
 // Image point, circle of confusion (image widths) and falloff at a point.
-fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Frame>) -> Ray {
+fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Pose>) -> Ray {
   let l = (*f).lens; let drop = l.x-p.z;
   let onFocus = p.xy*(l.x-l.z)/drop;
   let onEasel = p.xy*l.x/drop;
@@ -169,11 +174,11 @@ fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Frame>) -> Ray {
   // Inverse square and the aperture's own foreshortening.
   return Ray(uv,radius,(*f).light.x*facing*cosine*l.x*l.x/d2);
 }
-fn atEnd(f: Frame) -> Frame {
-  var g = f; g.pose = vec4f(f.goal.xyz,f.pose.w); g.bend.z = max(0.0,f.goal.w); g.bend.w = max(0.0,-f.goal.w); return g;
+fn atEnd(f: Pose) -> Pose {
+  var g = f; g.pose = f.goal; g.corners = f.goalCorners; g.edges = f.goalEdges; return g;
 }
-fn paperNormal(uv: vec2f, aspect: f32, f: ptr<function,Frame>) -> vec3f {
-  let b = (*f).bend; if (b.z == 0.0 && b.w == 0.0) { return vec3f(0,0,1); }
+fn paperNormal(uv: vec2f, aspect: f32, f: ptr<function,Pose>) -> vec3f {
+  if ((*f).pivot.z == 0.0) { return vec3f(0,0,1); }
   let e = .0015;
   let x = onBoard(uv+vec2f(e,0),aspect,f).xyz-onBoard(uv-vec2f(e,0),aspect,f).xyz;
   let y = onBoard(uv+vec2f(0,e),aspect,f).xyz-onBoard(uv-vec2f(0,e),aspect,f).xyz;
@@ -214,20 +219,23 @@ export function enlarger(frameMM, zoom, focus, fnumber) {
     gain: (8 / fnumber) ** 2 * reference ** 2,
   }
 }
-export const frameFloats = 20 + toolSlots * 16
+export const poseFloats = 36
+export const frameFloats = poseFloats + toolSlots * 16
 
-// Can this tool touch the light between the lens and the picture? Compares its
-// oriented bounds with the rectangle of light at its height.
-export function inBeam(tool, shape, lens, zoom, aspect) {
-  if (tool.z >= lens.height - .05) return false
+// Does a tool's oriented outline box overlap a centred w × h half-size rectangle?
+export function overlaps(tool, shape, w, h) {
   const c = Math.cos(tool.angle), s = Math.sin(tool.angle), [x0, y0, x1, y1] = shape.bounds
-  const k = 1 - tool.z / lens.height, pad = lens.aperture * tool.z / lens.height + .01
-  const w = zoom / 2 * k + pad, h = zoom / 2 / aspect * k + pad
   const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) =>
     [tool.x + (c * x - s * y) * tool.scale, tool.y + (s * x + c * y) * tool.scale])
-  const light = [[-w, -h], [w, -h], [w, h], [-w, h]]
+  const rect = [[-w, -h], [w, -h], [w, h], [-w, h]]
   return [[1, 0], [0, 1], [c, s], [-s, c]].every(([ax, ay]) => {
-    const on = p => p.map(([x, y]) => x * ax + y * ay), a = on(corners), b = on(light)
+    const on = p => p.map(([x, y]) => x * ax + y * ay), a = on(corners), b = on(rect)
     return Math.max(...a) > Math.min(...b) && Math.max(...b) > Math.min(...a)
   })
+}
+// Can this tool touch the light between the lens and the picture?
+export function inBeam(tool, shape, lens, zoom, aspect) {
+  if (tool.z >= lens.height - .05) return false
+  const k = 1 - tool.z / lens.height, pad = lens.aperture * tool.z / lens.height + .01
+  return overlaps(tool, shape, zoom / 2 * k + pad, zoom / 2 / aspect * k + pad)
 }

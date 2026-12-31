@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { deform } from './geometry.js'
+import { anchorIndex, deform as shape, makeRoom } from './geometry.js'
+
+// One corner or edge at a time: [u, v, curl, tilt].
+const one = ([u, v, curl, tilt]) => { const b = Array(8).fill(0); b[anchorIndex([u, v])] = curl; return [...b, tilt, u, v] }
+const deform = (u, v, aspect, bend) => shape(u, v, aspect, one(bend))
 
 function near(actual, expected, tolerance = 1e-10) {
   assert.ok(Math.abs(actual - expected) <= tolerance, `${actual} expected ${expected}`)
@@ -85,4 +89,30 @@ test('deep curl reaches beyond the centre while leaving a stable base',()=>{
     assert.equal(deform(1-anchor[0],1-anchor[1],1,bend)[2],0)
     assert.ok(deform(...anchor,1,bend)[3]>0)
   }
+})
+
+test('several places curl independently and leave the middle on the board', () => {
+  const both = [.3, 0, 0, .3, 0, 0, 0, 0, 0, 1, 1]
+  for (const [u, v] of [[0, 0], [.05, .1]]) assert.deepEqual(shape(u, v, 1.5, both), deform(u, v, 1.5, [0, 0, .3, 0]))
+  for (const [u, v] of [[1, 1], [.97, .9]]) assert.deepEqual(shape(u, v, 1.5, both), deform(u, v, 1.5, [1, 1, .3, 0]))
+  assert.deepEqual(shape(.5, .5, 1.5, both), [.5, .5, 0, 1])
+})
+test('neighbouring curls join without a step', () => {
+  const bend = [.8, .7, 0, 0, .5, 0, .6, 0, .4, .5, 0]
+  for (let i = 0; i < 400; i++) {
+    const at = t => shape(t, .3 * t + .1, 1.4, bend), a = at(i / 400), b = at((i + 1) / 400)
+    assert.ok(Math.hypot(a[0] - b[0], (a[1] - b[1]) / 1.4, a[2] - b[2]) < 1.6 * Math.hypot(1, .3 / 1.4) / 400, String(i))
+  }
+})
+test('pulling one side far over draws the opposite side down', () => {
+  const lift = [0, 0, 0, 0, .9, 1, .5, 0, 0]
+  const next = makeRoom(lift, 5, 1.5)
+  assert.ok(next[4] < .1, 'the left edge gives way to the right one')
+  assert.equal(next[6], .5); assert.equal(next[5], 1)
+})
+test('tilt carries a curl with it', () => {
+  const flat = shape(1, 1, 1.5, [0, 0, 0, .5, 0, 0, 0, 0, 0, 1, .5]), tilted = shape(1, 1, 1.5, [0, 0, 0, .5, 0, 0, 0, 0, 1, 1, .5])
+  const angle = Math.PI / 12
+  near(tilted[2], flat[0] * Math.sin(angle) + flat[2] * Math.cos(angle))
+  near(tilted[0], flat[0] * Math.cos(angle) - flat[2] * Math.sin(angle))
 })

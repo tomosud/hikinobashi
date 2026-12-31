@@ -1,6 +1,6 @@
 // Photograph → restored scene light → exposed emulsion → developed negative.
 // All spatial emulsion effects use the physical size of the film frame.
-import { chromaSize, couplers, easelWeights, headTransmission, lamp } from './film.js'
+import { chromaSize, easelWeights, headTransmission, lamp } from './film.js'
 import { count } from './spectra.js'
 import { halfFloats, mipCount } from './gpu.js'
 
@@ -30,12 +30,15 @@ const decode = `
 fn decode(v: vec3f) -> vec3f { return select(v/12.92, pow((v+.055)/1.055,vec3f(2.4)), v>vec3f(.04045)); }
 // Inverse of y = 1.06 xⁿ/(xⁿ+sⁿ), anchored at middle grey. Display white
 // returns 4.7 (26 × grey) with a finite slope.
+// k[0].x is the strength of the curve in this photograph, from 0 for plain
+// linear light to 1 for the full curve. See tone.js.
 fn uncurve(y: vec3f) -> vec3f {
-  return .18*pow((y/(1.06-y))/(.18/.88), vec3f(1.0/1.35));
+  let full = .18*pow((y/(1.06-y))/(.18/.88), vec3f(1.0/1.35));
+  return pow(max(y,vec3f(1e-7)),vec3f(1.0-k[0].x))*pow(max(full,vec3f(1e-7)),vec3f(k[0].x));
 }
 fn clipped(v: vec3f) -> vec3f { return smoothstep(vec3f(.955),vec3f(.996),v); }
 `
-const surveyCode = io(['source: texture_2d<f32>', out, 'marks: texture_storage_2d<rgba16float,write>'], false) + decode + main(`
+const surveyCode = io(['source: texture_2d<f32>', out, 'marks: texture_storage_2d<rgba16float,write>']) + decode + main(`
   // Colour of bright but unclipped surroundings, and the extent of clipping.
   let full = vec2i(textureDimensions(source));
   let step = vec2f(full)/vec2f(size);
@@ -50,7 +53,7 @@ const surveyCode = io(['source: texture_2d<f32>', out, 'marks: texture_storage_2
   }}
   textureStore(dest,p,tint/16.0+vec4f(1e-5));
   textureStore(marks,p,mark/16.0);`)
-const restoreCode = io(['source: texture_2d<f32>', out, 'tints: texture_2d<f32>', 'marks: texture_2d<f32>', 'smp: sampler'], false) + decode + `
+const restoreCode = io(['source: texture_2d<f32>', out, 'tints: texture_2d<f32>', 'marks: texture_2d<f32>', 'smp: sampler']) + decode + `
 fn at(p: vec2i) -> vec3f { return textureLoad(source,clamp(p,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb; }
 ` + main(`
   let centre = at(p);
@@ -80,12 +83,13 @@ fn at(p: vec2i) -> vec3f { return textureLoad(source,clamp(p,vec2i(0),vec2i(text
     // rising with their extent, so burning in finds a gradual tone.
     var depth = 0.0;
     for (var l=1.0; l<7.0; l+=1.0) { depth += textureSampleLevel(marks,smp,uv,l).a/6.0; }
-    x *= exp2(1.7*depth*depth*min(c.r,min(c.g,c.b)));
+    x *= exp2(1.1*depth*depth*min(c.r,min(c.g,c.b)));
   }
   textureStore(dest,p,vec4f(min(x,vec3f(60000)),1));`)
 
 // ---- Resampling -------------------------------------------------------------
-const resampleCode = io(['source: texture_2d<f32>', out], false) + `
+// k[0].xy is the share of the sheet which the photograph fills.
+const resampleCode = io(['source: texture_2d<f32>', out]) + `
 fn at(p: vec2i) -> vec3f { return max(vec3f(0),textureLoad(source,clamp(p,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb); }
 // Interpolate near-perceptual values: ringing stays invisible in shadows.
 fn pack(v: vec3f) -> vec3f { return pow(v,vec3f(1.0/2.4)); }
@@ -95,8 +99,8 @@ fn lanczos(x: f32, a: f32) -> f32 {
 }
 ` + main(`
   let source_size = vec2f(textureDimensions(source));
-  let scale = source_size/vec2f(size);
-  let pos = uv*source_size-.5;
+  let scale = source_size/(vec2f(size)*k[0].xy);
+  let pos = ((uv-.5)/k[0].xy+.5)*source_size-.5;
   if (max(scale.x,scale.y) > 1.02) {
     // Reduce scene light, not encoded values.
     let reach = vec2i(ceil(scale*2.0)); let origin = vec2i(floor(pos));
@@ -149,9 +153,9 @@ fn curve(logH: vec3f, column: u32) -> vec3f {
 }
 fn log10(v: vec4f) -> vec4f { return log2(max(v,vec4f(1e-6)))*.30103; }
 `
-const inhibitCode = io(['raw: texture_2d<f32>', out, 'curves: array<vec4f>'.replace(/^/, '')]).replace('var curves', 'var<storage,read> curves') + curveRead + main(`
+const inhibitCode = io(['raw: texture_2d<f32>', out, 'curves: array<vec4f>']).replace('var curves', 'var<storage,read> curves').replace('vec4f,4>', 'vec4f,5>') + curveRead + main(`
   let d = curve(log10(textureLoad(raw,p,0)).rgb,0u);
-  let m = mat3x3f(${couplers.flat().join(',')});
+  let m = mat3x3f(k[2].xyz,k[3].xyz,k[4].xyz);
   textureStore(dest,p,vec4f(m*d,0));`)
 const developCode = io(['raw: texture_2d<f32>', out, 'curves: array<vec4f>', 'near: texture_2d<f32>',
   'far1: texture_2d<f32>', 'far2: texture_2d<f32>', 'smp: sampler']).replace('var curves', 'var<storage,read> curves') + curveRead + `
@@ -191,7 +195,7 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
   // Negative carrier. Its opening is baked into the image plane, so focus,
   // aperture and paper tilt soften the edge exactly as they do the picture.
   let shape = vec2f(1.0,k[0].x);
-  let q = abs(uv-.5)*shape-shape*.5;
+  let q = abs(uv-.5)*shape-shape*.5*k[3].xy;
   let along = select(uv.x*1.0+select(3.0,5.0,uv.y>.5),uv.y*shape.y+select(0.0,9.0,uv.x>.5),q.x>q.y);
   let rough = k[0].z;
   let ragged = wave(along*9.0)*.55+wave(along*47.0)*.28+wave(along*260.0)*.17;
@@ -201,10 +205,11 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
   let open = smoothstep(.00042,-.00042,edge);
   // Glancing light from the metal rim makes a thin, uneven brighter line.
   let rim = exp(-pow((edge+.0011)/.0008,2.0))*(.34+.5*wave(along*31.0));
-  // A filed carrier also passes the clear rebate outside the frame.
+  // A filed carrier also passes the rebate outside the frame: clear on a
+  // negative, black on a slide.
   let film_edge = max(q.x,q.y)+k[0].w;
   let rebate = select(0.0,smoothstep(-.0004,.0004,film_edge),k[0].w > 0.0);
-  let dye = mix(d.rgb,vec3f(0),rebate);
+  let dye = mix(d.rgb,k[2].rgb,rebate);
   var total = vec3f(0); var level = 0.0;
   for (var i=0u; i<${count}u; i++) {
     let a = bands[i*2u]; let w = bands[i*2u+1u];
@@ -239,7 +244,7 @@ export function createNegative(kit) {
   }
 
   // Restored, scene-linear photograph at the working size.
-  async function load(source, width, height) {
+  async function load(source, width, height, tone = 1) {
     const trash = []
     const sizeIn = [source.width, source.height]
     const input = source.texture ?? device.createTexture({ label: 'Photograph', size: sizeIn, format: source.linear ? 'rgba32float' : 'rgba8unorm',
@@ -255,16 +260,23 @@ export function createNegative(kit) {
       const w = Math.max(1, Math.round(sizeIn[0] / reduce)), h = Math.max(1, Math.round(sizeIn[1] / reduce))
       const tints = texture(w, h, { mips: mipCount(w, h) }), marks = texture(w, h, { mips: mipCount(w, h) })
       linearSource = texture(...sizeIn)
-      trash.push(tints, marks, linearSource)
-      compute(encoder, 'Survey highlights', surveyCode, [input, level(tints, 0), level(marks, 0)], w, h)
+      const strength = uniform([tone, ...Array(15).fill(0)])
+      trash.push(tints, marks, linearSource, strength)
+      compute(encoder, 'Survey highlights', surveyCode, [input, level(tints, 0), level(marks, 0), strength], w, h)
       buildMips(encoder, tints); buildMips(encoder, marks)
-      compute(encoder, 'Restore tones', restoreCode, [input, linearSource, tints, marks, linear], ...sizeIn)
+      compute(encoder, 'Restore tones', restoreCode, [input, linearSource, tints, marks, linear, strength], ...sizeIn)
     }
+    // A photograph of other proportions than the sheet keeps its own. The
+    // carrier covers the rest.
+    const shape = sizeIn[0] / sizeIn[1] / (width / height)
+    const fit = Math.abs(shape - 1) < .004 ? [1, 1] : shape > 1 ? [1, 1 / shape] : [shape, 1]
+    const frame = uniform([...fit, ...Array(14).fill(0)])
+    trash.push(frame)
     release('scene')
     kept.scene = texture(width, height, { label: 'Scene light', usage: GPUTextureUsage.COPY_SRC })
-    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene], width, height)
+    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene, frame], width, height)
     await finish(encoder, trash)
-    geometry = { width, height }
+    geometry = { width, height, fit }
   }
 
   // Expose and develop the film. Repeats only when the stock or format changes.
@@ -283,9 +295,11 @@ export function createNegative(kit) {
     const grain = 1 / micron
     const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, Math.max(.32, 5.6 / micron), 0, 0, ...Array(8).fill(0)])
     trash.push(settings)
-    compute(encoder, 'Release inhibitors', inhibitCode, [exposed, inhibitor, curves, settings], width, height)
+    const release = uniform([film.range[0], film.range[1], film.size, 0, 0, 0, 0, 0, ...film.couplers.flatMap(r => [...r, 0])])
+    trash.push(release)
+    compute(encoder, 'Release inhibitors', inhibitCode, [exposed, inhibitor, curves, release], width, height)
     const spread = um => blur(encoder, inhibitor, Math.max(.35, um / micron), trash)
-    density = null; release('density')
+    density = null; kept.density?.destroy()
     kept.density = density = texture(width, height, { label: 'Developed negative' })
     compute(encoder, 'Develop film', developCode, [exposed, density, curves, spread(20), spread(210), spread(500), linear, settings], width, height)
     await finish(encoder, trash)
@@ -318,8 +332,8 @@ export function createNegative(kit) {
     const encoder = device.createCommandEncoder()
     const carrier = [height / width, .0045, filed ? .0062 : .0011, filed ? .0125 : 0]
     const silver = 10 ** greySilver
-    const print = uniform([...carrier, gain * lampLevel, silver, 0, 0, ...Array(8).fill(0)])
-    const view = uniform([...carrier, 1, 1, 0, 0, ...Array(8).fill(0)])
+    const print = uniform([...carrier, gain * lampLevel, silver, 0, 0, ...film.clear, 0, ...geometry.fit, 0, 0])
+    const view = uniform([...carrier, 1, 1, 0, 0, ...film.clear, 0, ...geometry.fit, 0, 0])
     trash.push(print, view)
     compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0),
       bands(paper.sensitivity.map(s => s.map((v, i) => v * lamp[i]))), null, print], width, height)
@@ -331,5 +345,6 @@ export function createNegative(kit) {
 
   return { setStocks, load, develop, project,
     get light() { return kept.light }, get glow() { return kept.glow }, get scene() { return kept.scene },
+    get fit() { return geometry?.fit ?? [1, 1] },
     get density() { return kept.density }, get stocks() { return stocks }, formats }
 }
