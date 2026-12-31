@@ -2,7 +2,8 @@
 //
 // Photograph → scene spectrum → film layers → dye density → enlarger light →
 // paper layers → print dyes → D50 viewing. Profile data comes from spektrafilm
-// by Andrea Volpato (CC BY-SA 4.0); the staging follows its published model.
+// by Andrea Volpato (CC BY-SA 4.0); the staging follows its published model
+// (GPLv3, as is this project: see LICENSE.txt).
 // Everything is prepared here once per film / paper pair. The GPU evaluates
 // the wavelength sums for every pixel, with no colour lookup tables between.
 import { cmf, count, daylight, dichroics, heatGlass, planck, wavelengths } from './spectra.js'

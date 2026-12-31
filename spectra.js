@@ -59,7 +59,7 @@ export const planck = kelvin => wavelengths.map(nm =>
   Math.expm1(14387769 / (560 * kelvin)) / ((nm / 560) ** 5 * Math.expm1(14387769 / (nm * kelvin))))
 
 // Measured transmittance, resampled from spektrafilm's data directory at
-// revision 3bb2c2d. See profiles/CHANGELOG.txt.
+// revision 3bb2c2d (GPLv3). See profiles/CHANGELOG.txt.
 // Schott KG3 heat glass, then the Durst dichroic wheels (per cent).
 export const heatGlass = list(`.8618 .861 .8583 .8522 .8451 .8373 .8305 .8252 .8215 .8193
   .8196 .8211 .8236 .8262 .8261 .8258 .8253 .8253 .8276 .8302 .8335 .8367 .8399 .8424

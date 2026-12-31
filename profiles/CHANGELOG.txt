@@ -4,9 +4,12 @@ Licensed CC BY-SA 4.0. See SPEKTRAFILM_LICENSE.txt in this directory.
 Source revision 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
 Original JSON profiles and license text copied without modification.
 
-Data derived from spektrafilm by Andrea Volpato
+Filter data and method, from spektrafilm by Andrea Volpato
 https://github.com/andreavolpato/spektrafilm
-Licensed CC BY-SA 4.0. Modified by Hikinobashi contributors.
+Licensed GPLv3, like this project. See LICENSE.txt in the directory above.
+Modified by Hikinobashi contributors, 2026.
+The CC BY-SA 4.0 license covers only the profiles of spektrafilm, not its
+filter data. An earlier version of this file said otherwise.
 spectra.js holds two measured data sets from the same source revision,
 interpolated to 5 nm: the cyan, magenta and yellow dichroic filters of a
 Durst Digital Light enlarger, and a Schott KG3 heat absorbing glass.
@@ -17,7 +20,7 @@ uses its published emulsion constants, except that the size of the crystals
 is scaled for each film to its granularity (see film.js). The code was written for this
 project; the upstream renderer is not included.
 
-Reversal papers, made for this project
+Reversal papers, made for this project and licensed GPLv3 with it
 kodak_radiance_iii.json, kodak_radiance_iii_copy.json and
 kodak_radiance_iii_hc.json do not come from spektrafilm. They were read from
 the printed curves in Kodak publications E-1766 (Ektachrome Radiance III

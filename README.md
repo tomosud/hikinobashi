@@ -32,4 +32,11 @@
 | フィルムと印画紙の特性 | 選択欄の下に一言。About this film and paper で、粒状度、コントラスト、特性曲線、分光感度のカードが開く |
 | 色 | Color headの点を動かす。実際のYとMフィルターの値が変わる |
 
-計算の仕組みと近似は [HANDOFF.md](HANDOFF.md)、画質の状態は [QUALITY_ISSUES.md](QUALITY_ISSUES.md)。フィルムと印画紙の測定値は Andrea Volpato の spektrafilm（CC BY-SA 4.0）。反転印画紙3種はKodakの公開資料の図から読み取った（[出所と加工](profiles/CHANGELOG.txt)）。このリポジトリ自体のライセンスは未定。
+計算の仕組みと近似は [HANDOFF.md](HANDOFF.md)、画質の状態は [QUALITY_ISSUES.md](QUALITY_ISSUES.md)。反転印画紙3種はKodakの公開資料の図から読み取った（[出所と加工](profiles/CHANGELOG.txt)）。
+
+## ライセンス
+
+- このプロジェクトは [GNU GPL バージョン3](LICENSE.txt)。手法の順序と定数、引き伸ばし機のフィルターと熱線吸収ガラスのデータは、Andrea Volpato の [spektrafilm](https://github.com/andreavolpato/spektrafilm)（GPLv3）に基づく
+- `profiles/` のうち spektrafilm から取り込んだフィルムと印画紙のデータ15個は [CC BY-SA 4.0](profiles/SPEKTRAFILM_LICENSE.txt)
+- アプリで作った画像に、これらのライセンスは及ばない
+- 製品名は各社の商標。このプロジェクトは Kodak、富士フイルム、Durst、Schott とは無関係で、承認も受けていない
