@@ -214,7 +214,7 @@ export function createEnlarger(kit) {
   // Fetched when a photograph first needs it.
   const make = (label, code) => device.createComputePipelineAsync({ label, layout: 'auto', compute: { module: device.createShaderModule({ label, code }), entryPoint: 'main' } })
   const prepare = () => ready ??= (async () => {
-    const [file, list] = await Promise.all([fetch(new URL('./models/realesr-general-x4v3.bin', import.meta.url)),
+    const [file, list] = await Promise.all([fetch(new URL('./models/realesr-general-x4v3.bin', import.meta.url), { cache: 'no-cache' }),
       Promise.all([make('Read photograph', fetchCode), make('Place enlargement', placeCode), ...plan.map((at, l) => make(`Layer ${l}`, convCode(l, at)))])])
     const halves = file.ok && new Uint16Array(await file.arrayBuffer())
     if (halves?.length !== weightCount) throw new Error('The model that cleans photos could not be loaded. Try again, or set Clean up to Off.')

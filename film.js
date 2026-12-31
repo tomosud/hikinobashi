@@ -320,7 +320,7 @@ export function neutralPack(film, paper, filters = dichroics) {
 const profiles = new Map()
 export async function profile(key) {
   if (!profiles.has(key)) {
-    const res = await fetch(new URL('./profiles/' + key + '.json', import.meta.url))
+    const res = await fetch(new URL('./profiles/' + key + '.json', import.meta.url), { cache: 'no-cache' })
     if (!res.ok) throw Error('Missing profile: ' + key)
     profiles.set(key, await res.json())
   }

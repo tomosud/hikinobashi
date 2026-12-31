@@ -5,7 +5,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0b0b">
 <title>Hikinobashi</title>
-<link rel="stylesheet" href="./style.css">
+<meta name="version" content="08f93570e5">
+<link rel="stylesheet" href="./style.css?v=c7ba817593">
+<script type="importmap">{"imports":{"./bath.js":"./bath.js?v=500355148e","./controls.js":"./controls.js?v=4423abc9be","./engine.js":"./engine.js?v=112370ca8d","./enlarge.js":"./enlarge.js?v=a2310fd308","./film.js":"./film.js?v=31fcbe4c87","./geometry.js":"./geometry.js?v=2245678b46","./gpu.js":"./gpu.js?v=f6b8bc9c66","./grain.js":"./grain.js?v=2c679bc621","./motion.js":"./motion.js?v=fcd0c90067","./negative.js":"./negative.js?v=591c6b65ae","./optics.js":"./optics.js?v=16e4a810d3","./plants.js":"./plants.js?v=4b508b2b14","./prints.js":"./prints.js?v=c3d50321e1","./radiance.js":"./radiance.js?v=caf825e0f2","./sample.js":"./sample.js?v=d9af1259b0","./scale.js":"./scale.js?v=4c765f3456","./scene.js":"./scene.js?v=b125a4633f","./spectra.js":"./spectra.js?v=f070338a05","./stocks.js":"./stocks.js?v=3bceda2d7b","./surface.js":"./surface.js?v=606cc4e79f","./timeline.js":"./timeline.js?v=1527389607","./tone.js":"./tone.js?v=064e2f18e2","./viewer.js":"./viewer.js?v=7e2a663d1b","./zip.js":"./zip.js?v=f81cc53dc5"}}</script>
+<script>
+// The page itself may come from the cache. Ask for the present one, and start
+// again if this one is old and nothing has begun yet. Versions: stamp.mjs
+{
+  const version = text => text.match(/<meta name="version" content="(\w*)/)?.[1], mine = document.querySelector('meta[name=version]').content
+  fetch(location.pathname, { cache: 'no-cache' }).then(r => r.ok ? r.text() : '').then(text => {
+    const now = version(text)
+    if (!now || now === mine || sessionStorage.getItem('version') === now || document.body?.dataset.stage !== 'load') return
+    sessionStorage.setItem('version', now)
+    location.reload()
+  }).catch(() => {})
+}
+</script>
 </head>
 <body data-stage="load">
 <svg hidden>
@@ -119,6 +134,6 @@
   <div class="choices"><button value="cancel">Cancel</button><button value="save">Download first</button><button value="delete" class="danger">Delete</button></div>
 </dialog>
 <dialog id="notice"><button class="close" aria-label="Close">×</button><h2></h2><p></p></dialog>
-<script type="module" src="./app.js"></script>
+<script type="module" src="./app.js?v=a5e19f7845"></script>
 </body>
 </html>
