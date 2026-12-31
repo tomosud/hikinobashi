@@ -1,7 +1,7 @@
 // The darkroom bench in 3D. It shares the lens, paper and tool geometry with
 // the exposure, so shadows, focus and falloff on screen are the ones printed.
 // World units are paper widths: x right, y toward you, z up.
-import { frameFloats, opticsWGSL, shapes, toolSlots } from './optics.js'
+import { celAt, celKind, frameFloats, gelKind, opticsWGSL, shapes, toolSlots } from './optics.js'
 import { firstKind } from './plants.js'
 import { packFrame } from './engine.js'
 import { bathWGSL, Sheet } from './bath.js'
@@ -33,6 +33,8 @@ struct Scene {
 @group(0) @binding(7) var plantEdge: texture_2d_array<f32>;
 @group(0) @binding(8) var plantSoft: texture_2d_array<f32>;
 @group(0) @binding(9) var plantSmp: sampler;
+@group(0) @binding(10) var celPicture: texture_2d<f32>;
+fn celSheet() -> Cel { return scene.frame.cel; }
 fn toolAt(i: i32) -> Tool { return scene.frame.tools[i]; }
 fn toolCount() -> i32 { return ${toolSlots}; }
 const FAR = 40.0;
@@ -86,16 +88,17 @@ fn projected(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32, taps: i32) ->
     let around = max(vec4f(1e-5),textureSampleLevel(glow,smp,ray.uv,log2(max(2.0,14.0*grain/film.z))));
     g *= pow(clamp(g/around,vec4f(.05),vec4f(20)),vec4f(1.6*near/pow(times,1.5)));
   }
-  return seen(g)*ray.gain*lamp*scene.look.z*visibleAlong(p,p,vec3f(0,0,(*f).lens.x),(*f).lens.w,.0004,f,skip,true);
+  let l = vec3f(0,0,(*f).lens.x); let size = (*f).lens.w;
+  return stained(seen(g),colourBetween(p,p,l,size,l,size,.0004,skip,true))*ray.gain*lamp*scene.look.z*visibleAlong(p,p,l,size,.0004,f,skip,true);
 }
 fn ambient(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32) -> vec3f {
   let s = vec3f(-1.5,-1.3,2.1); let toward = normalize(s-p);
   let d2 = dot(s-p,s-p)/8.9;
-  let red = SAFE*scene.room.y*(max(0.0,dot(n,toward))*visible(p,s,.42,.002,f,skip)/d2+.16*(.6+.4*n.z));
+  let red = SAFE*scene.room.y*(max(0.0,dot(n,toward))*visible(p,s,.42,.002,f,skip)*colourBetween(p,p,s,.42,s,.42,.002,skip,false).r/d2+.16*(.6+.4*n.z));
   var white = vec3f(0);
   if (scene.room.z > .001) {
     let w = vec3f(.5,-1.1,3.4);
-    white = vec3f(1.0,.985,.96)*scene.room.z*(.62*max(0.0,dot(n,normalize(w-p)))*visible(p,w,.7,.002,f,skip)+.4);
+    white = vec3f(1.0,.985,.96)*scene.room.z*(.62*max(0.0,dot(n,normalize(w-p)))*visible(p,w,.7,.002,f,skip)*stained(vec3f(1),colourBetween(p,p,w,.7,w,.7,.002,skip,false))+.4);
   }
   return red+white;
 }
@@ -387,6 +390,72 @@ fn plant(id: u32, tool: Tool, ray: vec3f) -> Out {
   return Out(vec4f(colour*cover,cover),c.z/c.w);
 }`
 
+// Filters and the cel are thin sheets you look through: first their colour, laid
+// over what is behind them, then the light they give back themselves.
+const panes = 56
+const sheetCode = common + /* wgsl */`
+struct V { @builtin(position) at: vec4f, @location(0) uv: vec2f, @location(1) p: vec3f, @location(2) n: vec3f, @location(3) @interpolate(flat) id: u32 }
+fn faceAt(uv: vec2f, t: Tool) -> vec3f {
+  var q: vec3f;
+  if (i32(t.b.w) == ${gelKind}) { q = vec3f((uv-.5)*vec2f(.26,.2)*t.a.w,0); }
+  else { let c = scene.frame.cel; q = celFace(uv,c.shape.x,c.corners,c.edges,c.sides.zw,c.sides.x)*c.shape.y*t.a.w; }
+  return t.a.xyz+vec3f(t.b.x*q.x-t.b.y*q.y,t.b.y*q.x+t.b.x*q.y,q.z);
+}
+@vertex fn vs(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> V {
+  let corner = array<vec2f,6>(vec2f(0,0),vec2f(1,0),vec2f(0,1),vec2f(0,1),vec2f(1,0),vec2f(1,1))[i%6u];
+  let cell = i/6u; let uv = (vec2f(f32(cell%${panes}u),f32(cell/${panes}u))+corner)/${panes}.0; let t = scene.frame.tools[id];
+  let p = faceAt(uv,t); let e = .002; let n = cross(faceAt(uv+vec2f(e,0),t)-faceAt(uv-vec2f(e,0),t),faceAt(uv+vec2f(0,e),t)-faceAt(uv-vec2f(0,e),t));
+  return V(clip(p+vec3f(0,0,.0006)),uv,p,normalize(n*sign(n.z+1e-12)),id);
+}
+fn painted(v: V, dx: vec2f, dy: vec2f) -> vec4f {
+  if (i32(scene.frame.tools[v.id].b.w) == ${gelKind}) { let w = gelBands(i32(scene.frame.tools[v.id].e.z)); return vec4f(saturate(TO_SEEN*w),1); }
+  return textureSampleGrad(celPicture,fine,v.uv,dx,dy);
+}
+@fragment fn through(v: V) -> @location(0) vec4f {
+  let s = painted(v,dpdx(v.uv),dpdy(v.uv)); let ray = normalize(v.p-scene.eye.xyz); let steep = abs(dot(normalize(v.n),ray));
+  // Raised, it is drawn thinner than it is, so that the picture under it stays
+  // in sight. The light meets all of it.
+  let raised = smoothstep(.008,.07,scene.frame.tools[v.id].a.z);
+  return vec4f(mix(max(s.rgb+1.0-s.a,vec3f(.004)),vec3f(1),.4*raised)*clearFilm(steep),1);
+}
+// Peg holes in the clear strip on top: a round one between two slots.
+fn peg(v: vec2f) -> f32 {
+  // In lengths of the longer side of the cel.
+  let c = scene.frame.cel.shape.x; let q = vec2f((v.x-.5)*min(1.0,c),v.y*min(1.0,1.0/c)-.043);
+  return min(length(q)-.0115,length(vec2f(max(0.0,abs(abs(q.x)-.19)-.017),q.y))-.0085);
+}
+@fragment fn shine(v: V) -> @location(0) vec4f {
+  let dx = dpdx(v.uv); let dy = dpdy(v.uv); let s = painted(v,dx,dy); var f = scene.frame.pose; let t = scene.frame.tools[v.id]; let id = i32(v.id); let gel = i32(t.b.w) == ${gelKind};
+  let ray = normalize(v.p-scene.eye.xyz); var n = normalize(v.n); let flip = select(1.0,-1.0,dot(n,ray) > 0.0); n *= flip;
+  let pixel = distance(v.p,scene.eye.xyz)*scene.eye.w; let up = n*sign(n.z+1e-6);
+  let wide = vec2f(1.0,1.0/scene.frame.cel.shape.x)*scene.frame.cel.shape.y; let size = select(wide,vec2f(.26,.2),gel)*t.a.w;
+  // Film is never quite flat, so what it mirrors sways a little.
+  let q = v.uv*size; let e = .004; let wave = vec2f(soft(q*14.0+vec2f(e,0)*14.0)-soft(q*14.0-vec2f(e,0)*14.0),soft(q*14.0+vec2f(0,e)*14.0)-soft(q*14.0-vec2f(0,e)*14.0))/(2.0*e)*.0035;
+  var bump = vec2f(0); var body = s.rgb*.05+.004;
+  if (!gel) {
+    // Opaque paint on the film: flat and even, thicker where a colour ends, so
+    // its edges stand up and catch the lamp.
+    let step = max(vec2f(.0011)/wide,(abs(dx)+abs(dy))); let g = vec3f(.45,.45,.45);
+    let l = textureSampleGrad(celPicture,fine,v.uv-vec2f(step.x,0),dx,dy); let r = textureSampleGrad(celPicture,fine,v.uv+vec2f(step.x,0),dx,dy);
+    let o = textureSampleGrad(celPicture,fine,v.uv-vec2f(0,step.y),dx,dy); let u = textureSampleGrad(celPicture,fine,v.uv+vec2f(0,step.y),dx,dy);
+    bump = vec2f(r.a-l.a+dot(r.rgb-l.rgb,g)*.5,u.a-o.a+dot(u.rgb-o.rgb,g)*.5)*.30*smoothstep(.006,.0012,pixel);
+    let grain = .97+.06*soft(q*vec2f(700.0,520.0)); body = s.rgb*.34*grain+.018*s.a+.004;
+  }
+  let tilt = wave+bump; let m = normalize(n-vec3f(t.b.x*tilt.x-t.b.y*tilt.y,t.b.y*tilt.x+t.b.x*tilt.y,0.0)*flip);
+  var c = body*(ambient(v.p,up,&f,id)*1.35+projected(v.p,up,&f,id,12)*select(.55,.7,gel));
+  let lamp = normalize(vec3f(-1.5,-1.3,2.1)-v.p); let h = saturate(dot(m,normalize(lamp-ray)));
+  let grazing = .0387+.9613*pow(1.0-saturate(-dot(m,ray)),5.0); let mirror = reflect(ray,m);
+  // The lamp itself, its glow on the wall, and a dim room above.
+  let room = smoothstep(.15,.95,mirror.z)*(.35+.65*smoothstep(-.35,.25,.8*mirror.x-.6*mirror.y+.18));
+  c += SAFE*scene.room.y*(pow(h,420.0)*1.3+pow(h,34.0)*.10+grazing*.55*room)+vec3f(scene.room.z*pow(h,60.0)*.2);
+  // The cut edge catches light, more so on the sheet in hand.
+  let near = min(v.uv,1.0-v.uv)*size; let line = max(.0016,pixel*1.6); var rim = 1.0-smoothstep(0.0,line,min(near.x,near.y));
+  if (!gel) { let d = abs(peg(v.uv)*scene.frame.cel.shape.y/min(1.0,scene.frame.cel.shape.x)*t.a.w); rim = max(rim,.8*(1.0-smoothstep(0.0,max(.0011,pixel*1.4),d))); }
+  c += (vec3f(select(.035,.13,id == i32(scene.extra.w)))+SAFE*.09*scene.room.y)*rim*(1.0-scene.room.z*.6);
+  // Paint covers what is behind it a little more than its colour alone would.
+  return vec4f(c,max(rim*.25,select(.22*s.a,0.0,gel)*(1.0-.6*smoothstep(.008,.07,t.a.z))));
+}`
+
 const headCode = common + /* wgsl */`
 struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
 @vertex fn vs(@builtin(vertex_index) i: u32) -> V {
@@ -468,7 +537,7 @@ struct V { @builtin(position) at: vec4f, @location(0) ndc: vec2f }
     let r = image(p,vec3f(0,0,1),&f);
     let q = abs(r.uv-.5)-.5;
     let g = textureSampleLevel(glow,smp,r.uv,6.5);
-    total += (max(g.rgb,vec3f(0))*eye2.rgb+g.a*TUNGSTEN*eye2.a)*min(r.gain,f.light.x*30.0)*smoothstep(0.0,-.05,max(q.x,q.y))*visibleAlong(p,p,vec3f(0,0,h),f.lens.w,.006,&f,-1,true);
+    total += stained(max(g.rgb,vec3f(0))*eye2.rgb+g.a*TUNGSTEN*eye2.a,colourBetween(p,p,vec3f(0,0,h),f.lens.w,vec3f(0,0,h),f.lens.w,.006,-1,true))*min(r.gain,f.light.x*30.0)*smoothstep(0.0,-.05,max(q.x,q.y))*visibleAlong(p,p,vec3f(0,0,h),f.lens.w,.006,&f,-1,true);
   }
   return vec4f(total*(b-a)/f32(steps)*scene.room.x*scene.look.z*f.light.z*.10*(1.0-smoothstep(.93,1.0,-ray.z)*.75),0);
 }`
@@ -504,30 +573,33 @@ export function createScene(engine, canvas) {
   const format = navigator.gpu.getPreferredCanvasFormat()
   context.configure({ device, format, alphaMode: 'opaque' })
   const hdr = 'rgba16float', samples = 4
+  const dye = { color: { srcFactor: 'zero', dstFactor: 'src' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } }
   const over = { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } }
   const bindLayout = device.createBindGroupLayout({ entries: [
     { binding: 0, visibility: 3, buffer: { type: 'read-only-storage' } },
     { binding: 1, visibility: 3, sampler: {} },
     ...[2, 3, 4].map(binding => ({ binding, visibility: 2, texture: {} })),
-    { binding: 5, visibility: 2, sampler: {} },
+    { binding: 5, visibility: 2, sampler: {} }, { binding: 10, visibility: 2, texture: {} },
     { binding: 6, visibility: 2, buffer: { type: 'read-only-storage' } },
     ...[7, 8].map(binding => ({ binding, visibility: 2, texture: { viewDimension: '2d-array' } })), { binding: 9, visibility: 2, sampler: {} },
   ] })
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
-  const make = (code, label, { blend, cull = 'none', flat = false } = {}) => {
+  const make = (code, label, { blend, cull = 'none', flat = false, entryPoint = 'fs' } = {}) => {
     const module = device.createShaderModule({ label, code })
     return device.createRenderPipelineAsync({ label, layout, vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format: hdr, blend }] },
+      fragment: { module, entryPoint, targets: [{ format: hdr, blend }] },
       primitive: { cullMode: cull }, ...!flat && { multisample: { count: samples },
         depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less-equal' } } })
   }
   // The whole of it takes long to compile the first time. At first no tool is
   // out and no print is made, so begin without the parts which draw those.
   const bare = code => code.replace('  var light = 1.0;\n  for (var i=0; i<toolCount(); i++) {', m => '  return 1.0;\n' + m)
+    .replace('  var left = vec3f(1);', m => '  return vec3f(1);\n' + m)
     .replace('  if (mode < 1.5) {\n    var wave', m => '  return vec4f(0);\n' + m)
   const enlarger = make(headCode, 'Enlarger', { blend: over }), beam = make(beamCode, 'Beam', { flat: true })
   const ready = Promise.all([make(bare(roomCode), 'Room at first'), make(bare(paperCode), 'Paper at first'), null, enlarger, beam])
-  const whole = ready.then(() => Promise.all([make(roomCode, 'Room'), make(paperCode, 'Paper'), make(toolCode, 'Tools', { blend: over, cull: 'front' }), enlarger, beam]))
+  const whole = ready.then(() => Promise.all([make(roomCode, 'Room'), make(paperCode, 'Paper'), make(toolCode, 'Tools', { blend: over, cull: 'front' }), enlarger, beam,
+    make(sheetCode, 'Color of the sheets', { blend: dye, entryPoint: 'through' }), make(sheetCode, 'Shine of the sheets', { blend: over, entryPoint: 'shine' })]))
   const postModule = device.createShaderModule({ code: postCode })
   const post = device.createRenderPipeline({ layout: 'auto', vertex: { module: postModule, entryPoint: 'vs' }, fragment: { module: postModule, entryPoint: 'fs', targets: [{ format }] } })
   const fine = device.createSampler({ minFilter: 'linear', magFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8 })
@@ -607,7 +679,7 @@ export function createScene(engine, canvas) {
     const haze = room.beam ? Math.max(0, Math.min(1, view.distance - .8)) * Math.max(0, Math.min(1, (1.4 - view.pitch) / .5)) : 0
     data[head + 14] = haze
     device.queue.writeBuffer(uniforms, 0, data)
-    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }, engine.plants.edge.createView(), engine.plants.soft.createView(), kit.linear]
+    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }, engine.plants.edge.createView(), engine.plants.soft.createView(), kit.linear, engine.cel.createView()]
       .map((resource, binding) => ({ binding, resource })) })
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginRenderPass({
@@ -615,7 +687,7 @@ export function createScene(engine, canvas) {
       depthStencilAttachment: { view: targets.depth.createView(), depthClearValue: 1, depthLoadOp: 'clear', depthStoreOp: 'discard' },
     })
     pass.setBindGroup(0, group)
-    const [roomP, paperP, toolP, headP, beamP] = pipelines
+    const [roomP, paperP, toolP, headP, beamP, dyeP, shineP] = pipelines
     pass.setPipeline(roomP); pass.draw(3)
     pass.setPipeline(paperP); pass.draw(grid * grid * 6)
     if (room.head > .01) {
@@ -634,10 +706,12 @@ export function createScene(engine, canvas) {
       if (x1 > x0 && y1 > y0) { pass.setScissorRect(x0, y0, x1 - x0, y1 - y0); pass.draw(3); pass.setScissorRect(0, 0, w, tall) }
     }
     if (room.tools && toolP) {
-      pass.setPipeline(toolP)
       const order = state.tools.map((t, i) => ({ t, i })).filter(({ t }) => t && !t.away)
         .map(({ t, i }) => ({ i, d: Math.hypot(t.x - l.eye[0], t.y - l.eye[1], t.z - l.eye[2]) })).sort((a, b) => b.d - a.d)
-      for (const { i } of order) pass.draw(36, 1, 0, i)
+      for (const { i } of order) {
+        if (!shapes[i].film) { pass.setPipeline(toolP); pass.draw(36, 1, 0, i); continue }
+        for (const p of [dyeP, shineP]) { pass.setPipeline(p); pass.draw(panes * panes * 6, 1, 0, i) }
+      }
     }
     pass.end()
     const air = encoder.beginRenderPass({ colorAttachments: [{ view: targets.beam.createView(), loadOp: 'clear', storeOp: 'store' }] })

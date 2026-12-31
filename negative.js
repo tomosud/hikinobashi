@@ -1,8 +1,9 @@
 // Photograph → restored scene light → exposed emulsion → developed negative.
 // All spatial emulsion effects use the physical size of the film frame.
-import { chromaSize, easelWeights, fringe, grains, headTransmission, lamp, lensColour, silverGrain } from './film.js'
+import { chromaSize, easelWeights, fringe, grains, headTransmission, lamp, lensColour, paperExposure, silverGrain } from './film.js'
+import { bands as bands3, greyPaper, splitCode, splitSize } from './gels.js'
 import { cloudMix, cloudSigma } from './grain.js'
-import { count } from './spectra.js'
+import { count, wavelengths } from './spectra.js'
 import { createEnlarger } from './enlarge.js'
 import { halfFloats, mipCount } from './gpu.js'
 
@@ -246,7 +247,7 @@ const greySilver = 2.35 / (1 + Math.exp(1.12 * .62))
 
 // All of it, to be compiled ahead.
 export const steps = [['Resample', resampleCode], ['Expose film', exposeCode], ['Scatter and halation', scatterCode], ['Release inhibitors', inhibitCode], ['Develop film', developCode],
-  ['Project for the eye', code.eye], ['Project onto paper', code.paper]]
+  ['Project for the eye', code.eye], ['Project onto paper', code.paper], ['Divide the light', splitCode]]
 
 export function createNegative(kit) {
   const { device, compute, texture, buffer, uniform, level, buildMips, blur, take, give, linear } = kit
@@ -256,6 +257,8 @@ export function createNegative(kit) {
   let coarse = grains.own // how much larger the grain is than the film's own
   let serial = 7 // another piece of film has other grain
   const kept = {}
+  const split = device.createTexture({ label: 'Light in three bands', size: [splitSize, splitSize, splitSize * 3], dimension: '3d', format: 'rgba16float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING })
+  const span = device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST })
 
   function release(name) { kept[name]?.destroy(); kept[name] = null }
   async function finish(encoder, trash) {
@@ -408,13 +411,25 @@ export function createNegative(kit) {
     device.queue.submit([encoder.finish()])
     device.queue.onSubmittedWorkDone().then(() => { bands.destroy(); k.destroy() })
   }
+  // How the light is divided among red, green and blue, for the filters in its
+  // way. See gels.js. It changes with the film, the paper and the colour head.
+  function divide(encoder, bands, pack, gain) {
+    const { film, paper } = stocks, head = headTransmission(pack), light = d => paperExposure(film, paper, d, head).map(v => Math.log2(v * gain))
+    const grey = bands3.map(f => wavelengths.reduce((t, nm, i) => t + lamp[i] * greyPaper[i] * f(nm), 0)), all = grey[0] + grey[1] + grey[2]
+    device.queue.writeBuffer(span, 0, new Float32Array([...light(film.top.map(v => v * 1.05)), gain, ...light([-.05, -.05, -.05]), 0, ...film.top, 0, ...grey.map(v => v / all), 0]))
+    const p = kit.pipeline(splitCode, 'Divide the light'), pass = encoder.beginComputePass({ label: 'Divide the light' })
+    pass.setPipeline(p)
+    pass.setBindGroup(0, device.createBindGroup({ layout: p.getBindGroupLayout(0), entries: [{ buffer: bands }, split.createView(), { buffer: span }].map((resource, binding) => ({ binding, resource })) }))
+    pass.dispatchWorkgroups(splitSize / 4, splitSize / 4, splitSize * 3 / 4)
+    pass.end()
+  }
   // One slice of the light for the paper. The last one completes it.
   function project(encoder, job, row, rows, last) {
     const { width } = geometry, { pack, filed = false, level: lampLevel = 1 } = job
     job.bands ??= bandsOf(stocks.paper.sensitivity.map(s => s.map((v, i) => v * lamp[i])), pack)
     const k = settings(filed, stocks.gain * lampLevel, 10 ** greySilver, row), done = [k]
     compute(encoder, 'Project onto paper', code.paper, [density, level(kept.light, 0), job.bands, linear, k], width, rows)
-    if (last) { buildMips(encoder, kept.light); done.push(job.bands) }
+    if (last) { buildMips(encoder, kept.light); divide(encoder, job.bands, pack, stocks.gain * lampLevel); done.push(job.bands) }
     return done
   }
 
@@ -428,7 +443,7 @@ export function createNegative(kit) {
   const coarsen = (key = 'own') => { coarse = grains[key] }
   return { setStocks, coarsen, load, keep, put, develop, project, show, ready, look,
     get width() { return geometry.width }, get height() { return geometry.height }, get draft() { return shown === 'draft' },
-    get light() { return kept.light }, get glow() { return kept[shown] }, get scene() { return kept.scene },
+    get light() { return kept.light }, get split() { return [split, span] }, get glow() { return kept[shown] }, get scene() { return kept.scene },
     get aspect() { return geometry ? geometry.width / geometry.height : 1.5 }, // width by height
     get density() { return kept.density }, get stocks() { return stocks }, formats }
 }

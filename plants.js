@@ -7,7 +7,7 @@
 // at the start, and every later look-up is exact for the nearest two sizes.
 export const span = .9        // side of the square which holds a plant
 export const texels = 1024
-export const firstKind = 9
+export const firstKind = 11 // 9 and 10 are the colour filters and the cel
 const unit = span / texels, first = 2 * unit, levels = 8 // smallest disc, and octaves
 
 // Numbers that look random but are the same every time.

@@ -1,7 +1,7 @@
 // How hands, paper and tools move. A fixed 240 Hz step keeps the feel, and the
 // exposure, independent of display refresh. Lengths are paper widths.
 import { anchorIndex, flatSheet, makeRoom } from './geometry.js'
-import { extent, overlaps } from './optics.js'
+import { cel, celAt, extent, overlaps } from './optics.js'
 export const stepMS = 1000 / 240
 const h = stepMS / 1000
 const cross = (ax, ay, bx, by) => ax * by - ay * bx
@@ -26,7 +26,9 @@ const handling = [
   { rate: 19, hover: .36, grow: 6 }, { rate: 18, hover: .52, grow: 14 }, { rate: 27, hover: .36, grow: 6 }, { rate: 26, hover: .40, grow: 6 },
   { rate: 22, hover: 0, grow: 6 }, { rate: 17, hover: 0, grow: 6 }, { rate: 21, hover: .42, grow: 2.4 },
   { rate: 18, hover: .5, grow: 5 }, { rate: 17, hover: .1, grow: 4 }, { rate: 17, hover: .1, grow: 4 }, { rate: 18, hover: .1, grow: 4 },
+  { rate: 21, hover: .4, grow: 7 }, { rate: 20, hover: .4, grow: 7 }, { rate: 21, hover: .4, grow: 7 }, { rate: 20, hover: 0, grow: 6 },
 ]
+const flatCurls = () => ({ bend: [...flatSheet], lift: Array(9).fill(0), vb: Array(9).fill(0) })
 
 export class Motion {
   constructor(shapes) {
@@ -51,14 +53,14 @@ export class Motion {
     this.aspect = aspect
     this.tools = this.shapes.map((s, i) => {
       const p = this.home(i)
-      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, spread: 0, vp: 0, neg: 0, vn: 0, soft: 0, vo: 0, goal: { ...p, scale: 1, neg: 0, soft: 0 }, height: 0, hover: handling[i].hover, seed: i * 1.9 }
+      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, spread: 0, vp: 0, neg: 0, vn: 0, soft: 0, vo: 0, goal: { ...p, scale: 1, neg: 0, soft: 0 }, height: 0, hover: handling[i].hover, seed: i * 1.9, ...i === celAt && flatCurls() }
     })
     this.clearPaper()
     this.held = null
     this.still = false
   }
   clearPaper() {
-    const lay = () => { this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, bend: [...flatSheet], lift: Array(9).fill(0), vb: Array(9).fill(0) } }
+    const lay = () => { this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, ...flatCurls() } }
     if (this.paper) this.around(lay); else lay()
     this.still = false
   }
@@ -86,20 +88,21 @@ export class Motion {
     this.held = { paper: true, lx, ly, x, y, fx: x, fy: y, vx: 0, vy: 0 }
     this.still = false
   }
-  // Every corner and edge keeps its own curl. The sheet has one tilt.
-  grabEdge(anchor, tilt) {
-    const p = this.paper, i = tilt ? 8 : anchorIndex(anchor)
+  // Every corner and edge keeps its own curl. The sheet has one tilt. on: the
+  // number of the cel, which bends in the same way.
+  grabEdge(anchor, tilt, on = null) {
+    const p = on === null ? this.paper : this.tools[on], i = tilt ? 8 : anchorIndex(anchor)
     if (tilt && (p.bend[9] !== anchor[0] || p.bend[10] !== anchor[1])) { p.bend.splice(8, 3, 0, ...anchor); p.lift[8] = p.vb[8] = 0 }
-    this.held = { edge: true, bend: i, from: p.lift[i] }
+    this.held = { edge: true, on, bend: i, from: p.lift[i] }
     this.still = false
   }
   pull(amount) {
-    const q = this.held, p = this.paper
+    const q = this.held, p = q.on === null ? this.paper : this.tools[q.on]
     p.lift[q.bend] = limit(q.from + amount, 0, 1)
-    if (q.bend < 8) p.lift = makeRoom(p.lift, q.bend, this.aspect)
+    if (q.bend < 8) p.lift = makeRoom(p.lift, q.bend, q.on === null ? this.aspect : cel.aspect)
     this.still = false
   }
-  flatten() { this.paper.lift.fill(0); this.still = false }
+  flatten(on = null) { (on === null ? this.paper : this.tools[on]).lift.fill(0); this.still = false }
   // Where the hand is. A tool in the air is held on the line of sight through
   // the pointer: (x, y) at height z, and (dx, dy) further for each unit of
   // height. So it stays under the pointer while it rises or comes down. `on`
@@ -139,7 +142,7 @@ export class Motion {
   // Shape and surroundings change places. In use the card grows all around.
   invert(i, on) { this.tools[i].goal.neg = Number(on); this.still = false }
   soften(i, soft) { this.tools[i].goal.soft = limit(soft, 0, 1); this.still = false }
-  putBack(i) { const t = this.tools[i]; t.height = 0; t.hover = handling[i].hover; Object.assign(t.goal, this.home(i), { scale: 1, neg: 0, soft: 0 }); this.still = false }
+  putBack(i) { const t = this.tools[i]; t.lift?.fill(0); t.height = 0; t.hover = handling[i].hover; Object.assign(t.goal, this.home(i), { scale: 1, neg: 0, soft: 0 }); this.still = false }
   rotate(i, a) { this.tools[i].goal.angle += a; this.still = false }
   nudgeTool(i, dx, dy) { const g = this.tools[i].goal; g.x += dx; g.y += dy; this.still = false }
   nudgePaper(dx, dy, a = 0) {
@@ -225,7 +228,7 @@ export class Motion {
         near(p[key] - p.goal[key], p[v])
       }
     }
-    p.lift.forEach((goal, i) => {
+    for (const p of [this.paper, this.tools[celAt]]) p?.lift?.forEach((goal, i) => {
       if (!goal && !p.bend[i] && !p.vb[i]) return
       let [v, s] = settle(p.bend[i], p.vb[i], goal, q?.edge ? 21 : 12)
       if (v < 1e-5 && goal === 0) v = s = 0
@@ -242,6 +245,6 @@ export class Motion {
     if (this.cache) return this.cache
     const p = this.paper, { stop, ...optics } = this.optics
     return this.cache = { ...optics, aperture: 4 * 2 ** (stop / 2), x: p.x, y: p.y, angle: p.angle, bend: [...p.bend],
-      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle, spread: t.spread, neg: limit(t.neg, 0, 1), soft: limit(t.soft, 0, 1) })) }
+      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle, spread: t.spread, neg: limit(t.neg, 0, 1), soft: limit(t.soft, 0, 1), ...t.bend && { bend: [...t.bend] } })) }
   }
 }

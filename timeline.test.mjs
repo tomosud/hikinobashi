@@ -57,3 +57,15 @@ test('a pause, a jump or a change of the lens is never joined over', () => {
   assert.equal(joined([still, [pose(.1), pose(.1), 1]]).length, 2)
   assert.equal(joined([still, still]).length, 1)
 })
+test('a cel which curls while the lamp is on keeps every part of its way', () => {
+  const flat = [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1], curl = v => ({ ...s, tools: [{ ...tool, bend: flat.map((k, i) => i === 3 ? v : k) }] })
+  const mid = between(curl(0), curl(.8), .25)
+  assert.ok(Math.abs(mid.tools[0].bend[3] - .2) < 1e-12)
+  assert.deepEqual(mid.tools[0].bend.slice(9), [1, 1])
+  // There and back is never joined to one still step.
+  const way = [0, .1, .2, .1, 0].map(curl), j = new Joiner(7e-5), out = []
+  for (let i = 0; i < 4; i++) out.push(...j.push([way[i], way[i + 1], .1]))
+  out.push(...j.flush())
+  assert.ok(out.length > 1 && Math.abs(out.reduce((t, q) => t + q[2], 0) - .4) < 1e-12)
+  assert.ok(Math.max(...out.flatMap(q => [q[0], q[1]]).map(q => q.tools[0].bend[3])) > .199)
+})

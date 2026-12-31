@@ -4,11 +4,12 @@ import { count, wavelengths } from './spectra.js'
 import { between, Joiner } from './timeline.js'
 import { createKit, mipCount, openDevice } from './gpu.js'
 import { createNegative, formats, steps } from './negative.js'
-import { deform, isFlat, peak } from './geometry.js'
+import { deform, flatSheet, isFlat, peak } from './geometry.js'
 import { bathWGSL, trays } from './bath.js'
 import { cloudArea, cloudSigma, dyeBands, dyeCube, grainOf, printNoise, silverArea, silverBase, silverSigma, trace } from './grain.js'
-import { enlarger, feather, frameFloats, inBeam, opticsWGSL, poseFloats, shapes, toolFloats, toolSlots } from './optics.js'
+import { cel, celAt, celFloats, enlarger, feather, frameFloats, inBeam, opticsWGSL, poseFloats, shapeCel, shapes, toolFloats, toolSlots } from './optics.js'
 import { drawPlants } from './plants.js'
+import { around, blankCel, layPicture, splitWGSL } from './gels.js'
 
 const capacity = 16
 const taps = 96
@@ -23,13 +24,16 @@ struct Batch { count: vec4u, rest: vec4f, corners: vec4f, edges: vec4f, frames: 
 @group(0) @binding(8) var plantEdge: texture_2d_array<f32>;
 @group(0) @binding(9) var plantSoft: texture_2d_array<f32>;
 @group(0) @binding(10) var plantSmp: sampler;
+@group(0) @binding(11) var celPicture: texture_2d<f32>;
 var<private> slot = 0u;
 fn toolAt(i: i32) -> Tool { return batch.frames[slot].tools[i]; }
 fn toolCount() -> i32 { return i32(batch.count.w); }
+fn celSheet() -> Cel { return batch.frames[slot].cel; }
 `
 // While paper and optics rest, light and shade separate: sum the seconds each
 // spot stays lit, and multiply by the projected image once at the end.
-const shadeCode = head + /* wgsl */`
+// Behind a filter or the cel, it is the seconds of red, of green and of blue.
+const shadeOf = colour => head + /* wgsl */`
 @group(0) @binding(2) var<storage,read_write> shade: array<f32>;
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) at: vec3u) {
   let id = at+vec3u(0,batch.count.z,0);
@@ -37,14 +41,16 @@ const shadeCode = head + /* wgsl */`
   let dim = vec2u(ceil(size/f32(cell)))+select(0u,1u,cell > 1u);
   if (any(id.xy >= dim)) { return; }
   let uv = select((vec2f(id.xy)+.5)/size,vec2f(id.xy)*f32(cell)/size,cell > 1u); let aspect = size.x/size.y;
-  var total = 0.0; var point = vec4f(0);
+  var total = ${colour ? 'vec3f(0)' : '0.0'}; var point = vec4f(0);
   for (var i=0u; i<batch.count.x; i++) {
     slot = i; var f = batch.frames[i].pose;
     if (i == 0u) { point = onBoard(uv,aspect,&f); }
-    total += f.light.y*visibleAlong(point.xyz,point.xyz,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,&f,-1,true);
+    total += f.light.y*visibleAlong(point.xyz,point.xyz,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,&f,-1,true)${colour ? `
+      *colourBetween(point.xyz,point.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,-1,true)` : ''};
   }
-  shade[id.y*dim.x+id.x] += total;
+  ${colour ? 'let k = (id.y*dim.x+id.x)*3u; shade[k] += total.x; shade[k+1u] += total.y; shade[k+2u] += total.z;' : 'shade[id.y*dim.x+id.x] += total;'}
 }`
+const shadeCode = shadeOf(false), shadeColour = shadeOf(true)
 const latentBindings = /* wgsl */`
 @group(0) @binding(1) var negative: texture_2d<f32>;
 @group(0) @binding(2) var smp: sampler;
@@ -56,28 +62,31 @@ fn deposit(at: u32, light: vec4f, colour: f32) {
   let dose = select(vec3f(light.a,0,0),light.rgb,colour > .5);
   latentRG[at] += dose.xy; latentB[at] += dose.z;
 }`
-const settleCode = head + latentBindings + /* wgsl */`
+const settleOf = colour => head + latentBindings + (colour ? splitWGSL(6) : '') + /* wgsl */`
 @group(0) @binding(5) var<storage,read> shade: array<f32>;
+fn lit(k: u32) -> ${colour ? 'vec3f' : 'f32'} { return ${colour ? 'vec3f(shade[k*3u],shade[k*3u+1u],shade[k*3u+2u])' : 'shade[k]'}; }
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) at: vec3u) {
   let id = at+vec3u(0,batch.count.z,0);
   let size = batch.rest.zw; let dim = vec2u(size);
   if (any(id.xy >= dim)) { return; }
   let aspect = size.x/size.y; let uv = (vec2f(id.xy)+.5)/size;
   var f = batch.frames[0].pose; let cell = batch.count.y;
-  var seconds: f32;
+  var seconds: ${colour ? 'vec3f' : 'f32'};
   if (cell > 1u) {
     let row = u32(ceil(size.x/f32(cell)))+1u; let q = (vec2f(id.xy)+.5)/f32(cell);
     let i = vec2u(q); let w = fract(q); let k = i.y*row+i.x;
-    seconds = mix(mix(shade[k],shade[k+1u],w.x),mix(shade[k+row],shade[k+row+1u],w.x),w.y);
-  } else { seconds = shade[id.y*dim.x+id.x]; }
-  if (seconds <= 0.0) { return; }
+    seconds = mix(mix(lit(k),lit(k+1u),w.x),mix(lit(k+row),lit(k+row+1u),w.x),w.y);
+  } else { seconds = lit(id.y*dim.x+id.x); }
+  if (${colour ? 'all(seconds <= vec3f(0))' : 'seconds <= 0.0'}) { return; }
   let point = onBoard(uv,aspect,&f);
   let ray = image(point.xyz,paperNormal(uv,aspect,&f),&f);
-  deposit(id.y*dim.x+id.x,throughLens(negative,smp,ray.uv,ray.radius,footprint(f),${taps},0.0)*ray.gain*seconds,f.light.w);
+  let light = throughLens(negative,smp,ray.uv,ray.radius,footprint(f),${taps},0.0);
+  deposit(id.y*dim.x+id.x,${colour ? 'throughGels(light,seconds)' : 'light*seconds'}*ray.gain,f.light.w);
 }`
+const settleCode = settleOf(false), settleColour = settleOf(true)
 // Moving paper. Every step integrates over the lens and along the path at the
 // same time, so a streak is continuous however far the sheet travels.
-const movingCode = head + latentBindings + /* wgsl */`
+const movingOf = colour => head + latentBindings + (colour ? splitWGSL(6) : '') + /* wgsl */`
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) at: vec3u) {
   let id = at+vec3u(0,batch.count.z,0);
   let size = batch.rest.zw; let dim = vec2u(size);
@@ -88,7 +97,8 @@ const movingCode = head + latentBindings + /* wgsl */`
   if (batch.rest.x > .5 && !liftedBy(uv,aspect,batch.corners,batch.edges)) {
     var f = batch.frames[0].pose; let p = onBoard(uv,aspect,&f); let ray = image(p.xyz,vec3f(0,0,1),&f);
     let open = visibleBetween(p.xyz,p.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,-1,true);
-    deposit(id.y*dim.x+id.x,throughLens(negative,smp,ray.uv,ray.radius,footprint(f),${taps},0.0)*ray.gain*open*batch.rest.y,f.light.w); return;
+    let light = throughLens(negative,smp,ray.uv,ray.radius,footprint(f),${taps},0.0);
+    deposit(id.y*dim.x+id.x,${colour ? 'throughGels(light,colourBetween(p.xyz,p.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,f.lens.x),f.lens.w,.6/size.x,-1,true))' : 'light'}*ray.gain*open*batch.rest.y,f.light.w); return;
   }
   var total = vec4f(0);
   for (var i=0u; i<batch.count.x; i++) {
@@ -113,10 +123,11 @@ const movingCode = head + latentBindings + /* wgsl */`
       light += w*textureSampleLevel(negative,smp,mix(a.uv,b.uv,t)+vec2f(cos(turn),sin(turn))*r,lod);
     }
     let open = visibleBetween(p.xyz,q.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,g.lens.x),g.lens.w,.6/size.x,-1,true);
-    total += light/weight*.5*(a.gain+b.gain)*open*f.light.y;
+    total += ${colour ? 'throughGels(light/weight,colourBetween(p.xyz,q.xyz,vec3f(0,0,f.lens.x),f.lens.w,vec3f(0,0,g.lens.x),g.lens.w,.6/size.x,-1,true))' : 'light/weight'}*.5*(a.gain+b.gain)*open*f.light.y;
   }
   deposit(id.y*dim.x+id.x,total,batch.frames[0].pose.light.w);
 }`
+const movingCode = movingOf(false), movingColour = movingOf(true)
 
 // Every spot of the sheet keeps its own development time for each of the three
 // layers, and how long it has been in acid. Stop bath soaks down through the
@@ -278,12 +289,15 @@ export function packFrame(s, end = s, seconds = 0) {
   f.set([s.x, s.y, s.angle, a[8], ...a.slice(0, 4), e.height, e.width, e.power, e.aperture, e.gain, seconds, 0, Number(!!s.color),
     end.x, end.y, end.angle, b[8], b[9], b[10], Number(!isFlat(a) || !isFlat(b)), z.gain, ...a.slice(4, 8), ...b.slice(0, 8),
     z.height, z.width, z.power, z.aperture, s.frame ?? 1.5])
+  // The curls of the cel, as those of the paper.
+  const c = s.tools?.[celAt]?.bend ?? flatSheet, d = end.tools?.[celAt]?.bend ?? c
+  f.set([...c.slice(0, 8), ...d.slice(0, 8), c[8], d[8], d[9], d[10], cel.aspect, cel.width, Number(!isFlat(c) || !isFlat(d)), 0], celFloats)
   s.tools?.forEach((t, i) => {
     if (!t) return
     const u = end.tools?.[i] ?? t, o = poseFloats + i * toolFloats, shape = shapes[i] ?? shapes[0]
     const lit = inBeam(t, shape, e, e.width, s.frame ?? 1.5) || ((u !== t || z !== e) && inBeam(u, shape, z, z.width, s.frame ?? 1.5))
     f.set([t.x, t.y, t.z, t.scale, Math.cos(t.angle), Math.sin(t.angle), shape.thick / 250, shape.kind,
-      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach, t.spread ?? 0, u.spread ?? 0, 0, 0,
+      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach, t.spread ?? 0, u.spread ?? 0, shape.gel ?? 0, 0,
       t.neg ?? 0, u.neg ?? 0, feather(shape.kind, t.soft ?? 0, t.scale), feather(shape.kind, u.soft ?? 0, u.scale)], o)
   })
   return f
@@ -294,9 +308,10 @@ export async function createEngine() {
   const negative = createNegative(kit), plants = drawPlants(kit), leaves = [plants.edge, plants.soft, kit.linear]
   // Every sheet is the same: 250 mm long, in proportions of 3 to 2.
   const width = 4096, height = 2731
+  let picture = blankCel(kit), shades // on the cel; and the seconds of light in three colors, made when needed
   let latentRG, latentB, print, proof, shade, bath, printCurves, printBands, seed = 1
   let jobs = [], joiner = null, group = null, lit = null
-  let queue = [], moving = false, open = null, cell = 1, stockKey = '', format = '', filtration = { pack: [0, 0, 0], filed: false }
+  let queue = [], moving = false, open = null, cell = 1, tinted = false, stockKey = '', format = '', filtration = { pack: [0, 0, 0], filed: false }
   const frames = device.createBuffer({ size: (header + capacity * frameFloats) * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
 
   async function setStocks(film, paper) {
@@ -349,6 +364,15 @@ export async function createEngine() {
     commit()
     while (jobs.length) { work(40); await device.queue.onSubmittedWorkDone() }
   }
+  // Another picture on the cel, or none.
+  async function setCel(image) {
+    if (latentRG) await settled()
+    const old = picture
+    picture = image ? layPicture(kit, image) : blankCel(kit)
+    const all = around(image?.width ?? 3, image?.height ?? 2)
+    shapeCel(image ? all.width / all.height : 1.5)
+    device.queue.onSubmittedWorkDone().then(() => old.destroy())
+  }
   async function restock(options) {
     await settled()
     await setStocks(options.film, options.paper)
@@ -383,13 +407,14 @@ export async function createEngine() {
     jobs = []; joiner = group = lit = null; queue = []; moving = false; open = null; seed = Math.random() * 40
     if (!latentRG) return
     const encoder = device.createCommandEncoder()
-    encoder.clearBuffer(latentRG); encoder.clearBuffer(latentB); encoder.clearBuffer(shade); encoder.clearBuffer(bath)
+    encoder.clearBuffer(latentRG); encoder.clearBuffer(latentB); encoder.clearBuffer(shade); encoder.clearBuffer(bath); if (shades) encoder.clearBuffer(shades)
     device.queue.submit([encoder.finish()])
   }
   // The integral is cut into short slices which run between frames, so light
   // and hands stay fluid however much there is to compute. Costs are typical
   // milliseconds for one time step over the whole sheet.
-  const cost = { 'Shade': .17, 'Shade finely': 2.7, 'Expose moving paper': 12, 'Expose paper': 12 }
+  const cost = { 'Shade': .17, 'Shade finely': 2.7, 'Expose moving paper': 12, 'Expose paper': 12,
+    'Shade colors': .5, 'Shade colors finely': 5.5, 'Expose moving paper in colors': 16, 'Expose paper in colors': 13 }
   let heavy = 1
   function job(label, code, resources, w, h, list, after) {
     const data = new Float32Array(header + list.length * frameFloats), first = list[0]
@@ -406,12 +431,13 @@ export async function createEngine() {
     })
     new Uint32Array(data.buffer, 0, 4).set([list.length, cell, 0, most]); data.set([Number(still), data[5], width, height], 4)
     const rows = Math.ceil(h / 8)
-    jobs.push({ label, code, resources, w, rows, data, after, row: 0, each: cost[label] * (label === 'Expose moving paper' ? heavy : 1) * list.length / rows })
+    jobs.push({ label, code, resources, w, rows, data, after, row: 0, each: cost[label] * (label.startsWith('Expose moving') ? heavy : 1) * list.length / rows })
   }
   // Whether nothing but curls moves within step f, nor since step a.
   const rests = (a, f) => {
     for (const [i, j] of [[0, 16], [1, 17], [2, 18], [8, 36], [9, 37], [10, 38], [11, 39], [12, 23]]) if (f[i] !== a[i] || f[j] !== f[i]) return false
     if (f[3] || f[19]) return false
+    if (f[poseFloats + celAt * toolFloats + 14]) for (let k = celFloats; k < poseFloats; k++) if (f[k] !== a[k] || k < celFloats + 8 && f[k] !== f[k + 8]) return false
     for (let o = poseFloats; o < frameFloats; o += toolFloats) {
       const lit = f[o + 7] && f[o + 14]
       if (lit !== (a[o + 7] && a[o + 14])) return false
@@ -440,10 +466,12 @@ export async function createEngine() {
   // Turn queued time steps into work for the GPU.
   function flush() {
     if (!queue.length) return
-    if (moving) job('Expose moving paper', movingCode, [frames, negative.light, kit.linear, latentRG, latentB, null, null, null, ...leaves], width, height, queue)
+    if (moving && tinted) job('Expose moving paper in colors', movingColour, [frames, negative.light, kit.linear, latentRG, latentB, null, ...negative.split, ...leaves, picture], width, height, queue)
+    else if (moving) job('Expose moving paper', movingCode, [frames, negative.light, kit.linear, latentRG, latentB, null, null, null, ...leaves], width, height, queue)
     else {
       const n = cell > 1 ? 1 : 0
-      job(cell > 1 ? 'Shade' : 'Shade finely', shadeCode, [frames, null, shade, null, null, null, null, null, ...leaves], Math.ceil(width / cell) + n, Math.ceil(height / cell) + n, queue)
+      if (tinted) shades ??= device.createBuffer({ size: (width + 1) * (height + 1) * 12, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST })
+      job((tinted ? 'Shade colors' : 'Shade') + (cell > 1 ? '' : ' finely'), tinted ? shadeColour : shadeCode, [frames, null, tinted ? shades : shade, null, null, null, null, null, ...leaves, ...tinted ? [picture] : []], Math.ceil(width / cell) + n, Math.ceil(height / cell) + n, queue)
       open = queue[0]
     }
     queue = []; moving = false; heavy = 1
@@ -456,7 +484,8 @@ export async function createEngine() {
   function close() {
     flush()
     if (!open) return
-    job('Expose paper', settleCode, [frames, negative.light, kit.linear, latentRG, latentB, shade], width, height, [open], encoder => encoder.clearBuffer(shade))
+    if (tinted) job('Expose paper in colors', settleColour, [frames, negative.light, kit.linear, latentRG, latentB, shades, ...negative.split], width, height, [open], encoder => encoder.clearBuffer(shades))
+    else job('Expose paper', settleCode, [frames, negative.light, kit.linear, latentRG, latentB, shade], width, height, [open], encoder => encoder.clearBuffer(shade))
     open = null
   }
   // Take one interval of the timeline.
@@ -512,7 +541,8 @@ export async function createEngine() {
       // Near the lens a small movement sweeps the shadow far across the sheet.
       const spread = 1 / Math.max(.08, 1 - Math.max(t.z, u.z) / lens)
       sweep = Math.max(sweep, spread * (Math.hypot(u.x - t.x, u.y - t.y) + Math.abs(u.angle - t.angle) * reach * Math.max(t.scale, u.scale)
-        + Math.abs(u.z - t.z) * .5 * spread + Math.abs(u.scale - t.scale) * reach))
+        + Math.abs(u.z - t.z) * .5 * spread + Math.abs(u.scale - t.scale) * reach
+        + (t.bend && t.bend !== u.bend ? t.bend.reduce((d, v, k) => d + (k < 9 ? Math.abs(u.bend[k] - v) * .9 : 0), 0) * cel.width * t.scale : 0)))
     })
     const paper = travel > .01 || optics > .001 || fade > 1e-6
     // Moving paper: 32 samples span at most 48 pixels. Tools: a straight
@@ -522,6 +552,9 @@ export async function createEngine() {
       const p = between(a, b, j / steps), q = j + 1 === steps ? b : between(a, b, (j + 1) / steps)
       const f = packFrame(p, q, seconds / steps)
       const lit = [...Array(toolSlots).keys()].filter(i => f[poseFloats + i * toolFloats + 7] && f[poseFloats + i * toolFloats + 14])
+      // Filters and the cel need the light of each color by itself.
+      const color = lit.some(i => shapes[i].film)
+      if (color !== tinted) { close(); tinted = color }
       if (paper) {
         if (!moving) { close(); moving = true }
         queue.push(f)
@@ -535,14 +568,19 @@ export async function createEngine() {
         if (moving || size !== cell || (open ?? queue[0]) && !same(open ?? queue[0], f)) { moving ? flush() : close(); cell = size }
         const prev = queue.at(-1)
         // Nothing moves in the light: lengthen the previous step.
-        if (prev && !moves(prev, lit) && !moves(f, lit) && prev.subarray(poseFloats).every((v, i) => v === f[poseFloats + i] || !lit.includes(Math.floor(i / toolFloats)) && !prev[poseFloats + i - i % toolFloats + 14])) { prev[13] += f[13]; continue }
+        if (prev && !moves(prev, lit) && !moves(f, lit) && (!lit.includes(celAt) || prev.subarray(celFloats, poseFloats).every((v, i) => v === f[celFloats + i])) && prev.subarray(poseFloats).every((v, i) => v === f[poseFloats + i] || !lit.includes(Math.floor(i / toolFloats)) && !prev[poseFloats + i - i % toolFloats + 14])) { prev[13] += f[13]; continue }
         queue.push(f)
       }
       if (queue.length === capacity) flush()
     }
   }
   const same = (a, b) => a.subarray(0, 28).every((v, i) => v === b[i] || i === 13 || i === 14)
-  const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * toolFloats; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] || f[o + 16] !== f[o + 17] || f[o + 20] !== f[o + 21] || f[o + 22] !== f[o + 23] })
+  const moves = (f, lit) => lit.some(i => {
+    const o = poseFloats + i * toolFloats
+    if (i === celAt) for (let k = 0; k < 8; k++) if (f[celFloats + k] !== f[celFloats + 8 + k] || f[celFloats + 16] !== f[celFloats + 17]) return true
+    for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true
+    return f[o + 4] !== f[o + 12] || f[o + 16] !== f[o + 17] || f[o + 20] !== f[o + 21] || f[o + 22] !== f[o + 23]
+  })
 
   // The sheet in its trays: a list of [from, to, development, seconds], where
   // from and to are shapes of bath.js.
@@ -619,10 +657,12 @@ export async function createEngine() {
     } finally { worker.terminate(); trash.forEach(b => b.destroy()) }
   }
   const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode], ['Soak', soakCode], ['Print for the file', exportCode], ...steps])
-  return { ready, device, kit, plants, load, restock, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
+  // Rarely needed at once, so nobody waits for these.
+  ready.then(() => kit.warm([['Shade colors', shadeColour], ['Expose paper in colors', settleColour], ['Expose moving paper in colors', movingColour]]))
+  return { ready, device, kit, plants, load, restock, setCel, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
     // Milliseconds of typical GPU time still to go.
     get left() { return jobs.reduce((t, j) => t + (j.rows - j.row) * j.each, 0) + (queue.length + (group?.list.length ?? 0)) * 12 + (open ? 12 : 0) },
     get idle() { return !jobs.length && !queue.length && !open && !group && !joiner?.list.length },
-    get print() { return print }, get proof() { return proof }, get width() { return width }, get height() { return height },
+    get cel() { return picture }, get print() { return print }, get proof() { return proof }, get width() { return width }, get height() { return height },
     get aspect() { return width / height }, get pack() { return filtration.pack }, get latent() { return [latentRG, latentB] } }
 }

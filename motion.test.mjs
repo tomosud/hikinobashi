@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Motion } from './motion.js'
-import { shapes } from './optics.js'
+import { celAt, shapes } from './optics.js'
 const run = (m, seconds) => { for (let i = 0; i < seconds * 240; i++) m.step() }
 
 test('the bench comes to rest and then costs nothing', () => {
@@ -99,4 +99,24 @@ test('a mask turns negative and soft by degrees, and goes back as it was', () =>
   for (let i = 0; i < 600; i++) m.step()
   const u = m.pose().tools[2]
   assert.ok(u.neg === 0 && u.soft < 1e-3 && u.spread === 0 && Math.abs(u.x - shapes[2].rest[0]) < 1e-3)
+})
+test('the cel curls and lies flat again by itself, and leaves the paper alone', () => {
+  const m = new Motion(shapes), t = m.tools[celAt]
+  m.grabEdge([1, 1], false, celAt); m.pull(.6); m.release(); run(m, 3)
+  assert.ok(Math.abs(t.bend[3] - .6) < 1e-3, t.bend.join(' '))
+  assert.ok(m.paper.bend.slice(0, 9).every(v => v === 0))
+  assert.ok(Math.abs(m.pose().tools[celAt].bend[3] - .6) < 1e-3)
+  m.grabEdge([0, .5], true, celAt); m.pull(.4); m.release(); run(m, 3)
+  assert.ok(Math.abs(t.bend[8] - .4) < 1e-3)
+  assert.deepEqual(t.bend.slice(9), [0, .5])
+  m.flatten(celAt); run(m, 3)
+  assert.ok(t.bend.slice(0, 9).every(v => v === 0) && m.still)
+})
+test('put back, the cel is flat again, and only it can curl', () => {
+  const m = new Motion(shapes), t = m.tools[celAt], { x, y } = t
+  m.grabEdge([0, 0], false, celAt); m.pull(.8); m.release(); run(m, 2)
+  m.grabTool(celAt, t.x, t.y); m.point(0, 0); run(m, 1); m.release()
+  m.putBack(celAt); run(m, 5)
+  assert.ok(Math.hypot(t.x - x, t.y - y) < 1e-3 && t.bend.slice(0, 9).every(v => v === 0))
+  m.tools.forEach((q, i) => assert.equal(!!q.bend, i === celAt))
 })
