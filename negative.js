@@ -271,7 +271,7 @@ export function createNegative(kit) {
   // Restored, scene-linear photograph at the working size. With `add` its light
   // joins the photographs already on this frame, so any number of them costs
   // no more memory, printing time or development than one.
-  // clean: { strength, key, ...pace } removes noise and adds detail first.
+  // clean: { strength, detail, key, ...pace } removes noise or adds detail first.
   async function load(source, width, height, tone = 1, add = false, clean = null) {
     const trash = []
     if (add) ({ width, height } = geometry)
@@ -283,15 +283,16 @@ export function createNegative(kit) {
     else if (source.linear) device.queue.writeTexture({ texture: input }, source.linear, { bytesPerRow: source.width * 16 }, sizeIn)
     else device.queue.copyExternalImageToTexture({ source }, { texture: input }, sizeIn)
     if (clean && !source.linear && !source.texture) {
-      if (!cleaned || cleaned.key !== clean.key || cleaned.strength !== clean.strength) {
-        cleaned?.texture.destroy(); cleaned = null
+      const same = ['key', 'strength', 'detail'].every(k => cleaned?.[k] === clean[k])
+      if (!same) {
+        cleaned?.texture?.destroy(); cleaned = null
         const k = Math.max(width, height) / Math.max(...sizeIn)
         try {
-          cleaned = { key: clean.key, strength: clean.strength, texture: await enlarger.enlarge(input, ...sizeIn.map(v => Math.max(8, Math.round(v * k))), clean.strength, clean) }
+          cleaned = { key: clean.key, strength: clean.strength, detail: clean.detail, texture: await enlarger.enlarge(input, ...sizeIn.map(v => Math.max(8, Math.round(v * k))), clean) }
         } catch (error) { trash.forEach(t => t.destroy()); throw error }
       }
-      input = cleaned.texture; sizeIn = [input.width, input.height]
-    } else { cleaned?.texture.destroy(); cleaned = null }
+      if (cleaned.texture) { input = cleaned.texture; sizeIn = [input.width, input.height] }
+    } else { cleaned?.texture?.destroy(); cleaned = null }
     let encoder = device.createCommandEncoder()
     let linearSource = input
     if (!source.linear) {

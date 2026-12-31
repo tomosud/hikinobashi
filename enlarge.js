@@ -6,20 +6,28 @@
 // written for this project. The network works on encoded values, as it was
 // trained. All averages between pixels are made in linear light.
 //
-// A small photograph gets its detail from the network, tempered by the plain
-// enlargement. A large one has detail of its own: the network cleans a reduced
-// copy, and what the photograph holds beyond that is put back where it rises
-// above the noise, which is measured in the photograph itself.
+// Cleaning and new detail can be had separately. A large photograph which is only
+// cleaned has detail of its own: the network sees a reduced copy, and what the
+// photograph holds beyond that is put back where it rises above the noise, which
+// is measured in the photograph itself.
 
 const layers = 34, features = 64, taps = 9
 // A result depends on the 34 pixels around it. Tiles overlap by that much, so
 // they join without a seam.
 const widest = 632
 export const margin = 36
-// Photographs beyond the first length count as large, and the network sees them
-// reduced to the second.
-export const reach = 1600, reduced = 1200
-export const strengths = { light: { share: .7, over: 1 }, strong: { share: 1, over: 2.5 } }
+// The network cleans and enlarges at once. Both are taken apart again: what it
+// changes at the size of the photograph is the cleaning, and what lies beyond the
+// photograph's own pixels is the detail.
+// To clean alone, photographs over `reach` are shown to it reduced to `reduced`.
+// Detail is only added below `roomy`, where the negative has room for it.
+export const reach = 1600, reduced = 1200, roomy = 3000
+// What is left of the texture which the network takes away, in brightness and in
+// colour, and how far detail must rise above the noise to stay as it is. Coloured
+// specks look like a fault. Fine texture in the greys looks like skin and cloth.
+export const strengths = { off: { grey: 1, colour: 1, over: 0 }, light: { grey: .55, colour: .2, over: .6 }, strong: { grey: 0, colour: 0, over: 2.5 } }
+const newDetail = .85 // share of the detail. All of it looks drawn
+export const addsDetail = (width, height, detail) => !!detail && Math.max(width, height) < roomy
 const span = l => [l ? features : 4, l < layers - 1 ? features : 48]
 // Where each layer starts among the weights, in vec4.
 export function layout() {
@@ -127,28 +135,33 @@ const surveyCode = `
   }}
   dest[id.y*blocks.x+id.x] = total/${block * block}.0;
 }`
-// k: the noise at eight brightnesses, then the share of the network and how far
-// detail must rise above the noise (0 for a photograph with none of its own).
+// k: the noise at eight brightnesses, then the texture to keep in brightness and
+// colour, how far detail must rise above the noise (0 where the network saw every
+// pixel), and the share of new detail.
 const joinCode = `
 @group(0) @binding(0) var photo: texture_2d<f32>;
 @group(0) @binding(1) var clean: texture_2d<f32>;
-@group(0) @binding(2) var dest: texture_storage_2d<rgba16float,write>;
-@group(0) @binding(3) var<uniform> k: array<vec4f,3>;
+@group(0) @binding(2) var full: texture_2d<f32>;
+@group(0) @binding(3) var dest: texture_storage_2d<rgba16float,write>;
+@group(0) @binding(4) var<uniform> k: array<vec4f,3>;
 fn noise(i: i32) -> f32 { let n = clamp(i,0,7); return k[n/4][n%4]; }
 @compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
   let size = textureDimensions(dest);
   if (any(id.xy >= size)) { return; }
   let p = vec2i(id.xy);
   let base = textureLoad(photo,p,0).rgb; var v = textureLoad(clean,p,0).rgb;
-  if (k[2].y > 0.0) {
+  let lost = base-v; let grey = vec3f(dot(lost,vec3f(.3,.6,.1))); let left = grey*k[2].x+(lost-grey)*k[2].y;
+  let detail = (textureLoad(full,p,0).rgb-v)*k[2].w;
+  if (k[2].z > 0.0) {
     var energy = 0.0; var weight = 0.0;
     for (var j=-2; j<=2; j++) { for (var i=-2; i<=2; i++) {
       let q = clamp(p+vec2i(i,j),vec2i(0),vec2i(size)-1); let d = textureLoad(photo,q,0).rgb-textureLoad(clean,q,0).rgb;
       let w = exp(-f32(i*i+j*j)*.25); energy += w*dot(d,d); weight += w;
     }}
     let at = clamp(dot(v,vec3f(.3,.6,.1)),0.0,1.0)*8.0-.5; let n = mix(noise(i32(floor(at))),noise(i32(floor(at))+1),fract(at));
-    v += (base-v)*max(0.0,1.0-k[2].y*n*weight/max(1e-9,energy));
-  } else { v = mix(base,v,k[2].x); }
+    v += mix(left,lost,max(0.0,1.0-k[2].z*n*weight/max(1e-9,energy)));
+  } else { v += left; }
+  v += detail;
   // White stays white: the film chain reads from it where the camera gave up.
   textureStore(dest,p,vec4f(clamp(mix(v,base,smoothstep(vec3f(.96),vec3f(.995),base)),vec3f(0),vec3f(1)),1));
 }`
@@ -262,16 +275,21 @@ export function createEnlarger(kit) {
     } catch (error) { dest.destroy(); throw error } finally { [...buffers, size, area, band].forEach(b => b.destroy()) }
   }
 
-  // photo: a texture of encoded values. Returns one of the size asked for.
-  async function enlarge(photo, width, height, strength = 'light', pace = {}) {
-    const { share, over } = strengths[strength], trash = []
+  // photo: a texture of encoded values. Returns one of the size asked for, or
+  // null where nothing would change.
+  async function enlarge(photo, width, height, { strength = 'off', detail = false, ...pace } = {}) {
+    const finer = addsDetail(photo.width, photo.height, detail)
+    if (strength === 'off' && !finer) return null
+    const { grey, colour: tint, over } = strengths[strength], trash = []
     const once = f => { const e = device.createCommandEncoder(); f(e); device.queue.submit([e.finish()]) }
-    const sized = (w, h) => { const t = texture(w, h); trash.push(t); once(e => compute(e, 'Change size', sizeCode, [photo, t], w, h)); return t }
-    const long = Math.max(photo.width, photo.height), large = long > reach
+    const sized = (t, w, h) => { const d = texture(w, h); trash.push(d); once(e => compute(e, 'Change size', sizeCode, [t, d], w, h)); return d }
+    const long = Math.max(photo.width, photo.height), large = !finer && long > reach
     try {
-      const small = large ? sized(...[photo.width, photo.height].map(v => Math.max(1, Math.round(v * reduced / long)))) : photo
-      const clean = await network(small, width, height, pace); trash.push(clean)
-      const base = sized(width, height)
+      const small = large ? sized(photo, ...[photo.width, photo.height].map(v => Math.max(1, Math.round(v * reduced / long)))) : photo
+      const full = await network(small, width, height, pace); trash.push(full)
+      const base = sized(photo, width, height)
+      // The network's picture with no more than the photograph's own pixels.
+      const clean = large ? full : sized(sized(full, photo.width, photo.height), width, height)
       let noise = Array(8).fill(0)
       if (large) {
         const x = Math.floor(width / block), y = Math.floor(height / block), bytes = x * y * 8
@@ -282,9 +300,9 @@ export function createEnlarger(kit) {
         await back.mapAsync(GPUMapMode.READ)
         noise = noiseCurve(new Float32Array(back.getMappedRange()))
       }
-      const k = uniform([...noise, share, large ? over : 0, 0, 0]); trash.push(k)
+      const k = uniform([...noise, grey, tint, large ? over : 0, finer ? newDetail : 0]); trash.push(k)
       const dest = texture(width, height, { label: 'Clean photograph', usage: GPUTextureUsage.COPY_SRC })
-      once(e => compute(e, 'Join detail', joinCode, [base, clean, dest, k], width, height))
+      once(e => compute(e, 'Join detail', joinCode, [base, clean, full, dest, k], width, height))
       await device.queue.onSubmittedWorkDone()
       return dest
     } finally { trash.forEach(t => t.destroy()) }

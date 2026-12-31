@@ -316,7 +316,7 @@ canvas.addEventListener('wheel', e => {
     selected = i
     const t = motion.tools[i]
     if (e.altKey) motion.rotate(i, n * .07)
-    else if (e.shiftKey || drag) { if (drag?.kind === 'tool') { drag.free = true; track(0, 0) } motion.setHeight(i, Math.min(t.height, motion.ceiling) + n * (.02 + t.height * .05)); frameHeight() }
+    else if (e.shiftKey || drag && !e.ctrlKey && !e.metaKey) { if (drag?.kind === 'tool') { drag.free = true; track(0, 0) } motion.setHeight(i, Math.min(t.height, motion.ceiling) + n * (.02 + t.height * .05)); frameHeight() }
     else { motion.resize(i, Math.exp(n * .09)); frameHeight() }
   } else if (!drag) {
     // Move toward the point under the cursor.
@@ -366,7 +366,7 @@ function refresh() {
   $('open').disabled = $('add').disabled = busy || lamp && !run
   // An exposed sheet stays what it is. Another negative may follow on it.
   for (const id of ['stock', 'paper']) { $(id).disabled = total > 0; $(id).title = total ? 'Start a new sheet to change this' : '' }
-  $('clean').disabled = !!adding
+  $('clean').disabled = $('detail').disabled = !!adding
   $('tones').disabled = !!adding || !shots.some(s => s.encoded)
   $('overlapRow').hidden = shots.length < 2
   $('filename').textContent = shots.length > 1 ? `${shots[0].name} + ${shots.length - 1}` : shots[0]?.name ?? ''
@@ -577,12 +577,12 @@ async function* photographs(sources) {
   }
   if (missed.length) notice(missed.length > 1 ? 'Some files could not be opened' : 'Could not open ' + missed[0], (missed.length > 1 ? missed.join(', ') + '. ' : '') + wrong)
 }
-// How a photograph is cleaned before it meets the film. In the background it
+// How a photograph is cleaned, or given detail, before it meets the film. In the background it
 // takes short turns, and none while the lamp is on.
-const clean = (p, behind = false) => p.encoded && $('clean').value !== 'off' ? { key: p.source.read, strength: $('clean').value,
+const clean = (p, behind = false) => p.encoded && ($('clean').value !== 'off' || $('detail').value === 'on') ? { key: p.source.read, strength: $('clean').value, detail: $('detail').value === 'on',
   slice: behind ? 7 : 30,
   wait: behind ? async () => { do await new Promise(requestAnimationFrame); while (run || waiting) } : null,
-  progress: behind ? null : v => { $('wait').textContent = `Cleaning ${p.source.name}, ${Math.round(v * 100)}%` } } : null
+  progress: behind ? null : v => { $('wait').textContent = `Preparing ${p.source.name}, ${Math.round(v * 100)}%` } } : null
 const shotOf = p => ({ name: p.source.name, read: p.source.read, solid: p.source.solid, encoded: p.encoded, sample: p.source.sample })
 // A new negative of one photograph, or of several on top of each other.
 // keep: leave the sheet and the tools as they are.
@@ -676,8 +676,10 @@ for (const id of ['film', 'paper', 'format']) $(id).onchange = async () => {
   else settings = { ...settings, format: old }
 }
 $('tones').onchange = () => reload(true)
-$('clean').value = localStorage.getItem('clean') ?? 'light'
-$('clean').onchange = () => { localStorage.setItem('clean', $('clean').value); if (shots.some(s => s.encoded)) reload(true) }
+for (const id of ['clean', 'detail']) {
+  $(id).value = localStorage.getItem('photo ' + id) ?? 'off'
+  $(id).onchange = () => { localStorage.setItem('photo ' + id, $(id).value); if (shots.some(s => s.encoded)) reload(true) }
+}
 $('overlap').onchange = () => prepare('Developing the film', () => engine.restock(options()))
 $('carrier').onchange = () => filter()
 $('stock').onchange = () => {

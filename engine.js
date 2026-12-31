@@ -7,7 +7,8 @@ import { createNegative, formats } from './negative.js'
 import { deform, isFlat } from './geometry.js'
 import { bathWGSL } from './bath.js'
 import { cloudArea, cloudSigma, dyeBands, grainOf, printNoise, silverArea, silverSigma, trace } from './grain.js'
-import { enlarger, frameFloats, inBeam, opticsWGSL, poseFloats, shapes } from './optics.js'
+import { enlarger, frameFloats, inBeam, opticsWGSL, poseFloats, shapes, toolFloats, toolSlots } from './optics.js'
+import { drawPlants } from './plants.js'
 
 const capacity = 16
 const taps = 96
@@ -16,6 +17,9 @@ const coarse = 4 // shade is stored per 4 × 4 pixels where shadows are soft
 const head = opticsWGSL + /* wgsl */`
 struct Batch { count: vec4u, frames: array<Frame,${capacity}> } // frames, cell size, first row
 @group(0) @binding(0) var<storage,read> batch: Batch;
+@group(0) @binding(8) var plantEdge: texture_2d_array<f32>;
+@group(0) @binding(9) var plantSoft: texture_2d_array<f32>;
+@group(0) @binding(10) var plantSmp: sampler;
 var<private> slot = 0u;
 fn toolAt(i: i32) -> Tool { return batch.frames[slot].tools[i]; }
 `
@@ -261,17 +265,17 @@ export function packFrame(s, end = s, seconds = 0) {
     z.height, end.zoom, z.focalPlane, z.aperture])
   s.tools?.forEach((t, i) => {
     if (!t) return
-    const u = end.tools?.[i] ?? t, o = poseFloats + i * 16, shape = shapes[i] ?? shapes[0]
+    const u = end.tools?.[i] ?? t, o = poseFloats + i * toolFloats, shape = shapes[i] ?? shapes[0]
     const lit = inBeam(t, shape, e, s.zoom, s.aspect ?? 1.5) || ((u !== t || z !== e) && inBeam(u, shape, z, end.zoom, s.aspect ?? 1.5))
     f.set([t.x, t.y, t.z, t.scale, Math.cos(t.angle), Math.sin(t.angle), shape.thick / 250, shape.kind,
-      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach], o)
+      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach, t.spread ?? 0, u.spread ?? 0], o)
   })
   return f
 }
 export async function createEngine() {
   const device = await openDevice()
   const kit = createKit(device)
-  const negative = createNegative(kit)
+  const negative = createNegative(kit), plants = drawPlants(kit), leaves = [plants.edge, plants.soft, kit.linear]
   let width = 0, height = 0, latentRG, latentB, print, proof, shade, bath, printCurves, printBands, seed = 1
   let jobs = [], joiner = null, group = null, lit = null
   let queue = [], moving = false, open = null, cell = 1, stockKey = '', format = '', filtration = { pack: [0, 0, 0], filed: false }
@@ -398,10 +402,10 @@ export async function createEngine() {
   // Turn queued time steps into work for the GPU.
   function flush() {
     if (!queue.length) return
-    if (moving) job('Expose moving paper', movingCode, [frames, negative.light, kit.linear, latentRG, latentB], width, height, queue)
+    if (moving) job('Expose moving paper', movingCode, [frames, negative.light, kit.linear, latentRG, latentB, null, null, null, ...leaves], width, height, queue)
     else {
       const n = cell > 1 ? 1 : 0
-      job(cell > 1 ? 'Shade' : 'Shade finely', shadeCode, [frames, negative.light, shade], Math.ceil(width / cell) + n, Math.ceil(height / cell) + n, queue)
+      job(cell > 1 ? 'Shade' : 'Shade finely', shadeCode, [frames, negative.light, shade, null, null, null, null, null, ...leaves], Math.ceil(width / cell) + n, Math.ceil(height / cell) + n, queue)
       open = queue[0]
     }
     queue = []; moving = false; heavy = 1
@@ -464,7 +468,7 @@ export async function createEngine() {
     const fade = Math.abs(Math.log(then.gain / from.gain))
     let sweep = 0
     a.tools?.forEach((t, i) => {
-      const u = b.tools?.[i], reach = shapes[i]?.reach
+      const u = b.tools?.[i], reach = shapes[i]?.kind === 2 ? .03 : shapes[i]?.reach
       if (!t || !u || t === u) return
       // Near the lens a small movement sweeps the shadow far across the sheet.
       const spread = 1 / Math.max(.08, 1 - Math.max(t.z, u.z) / lens)
@@ -478,7 +482,7 @@ export async function createEngine() {
     for (let j = 0; j < steps; j++) {
       const p = between(a, b, j / steps), q = j + 1 === steps ? b : between(a, b, (j + 1) / steps)
       const f = packFrame(p, q, seconds / steps)
-      const lit = [...Array(8).keys()].filter(i => f[poseFloats + i * 16 + 7] && f[poseFloats + i * 16 + 14])
+      const lit = [...Array(toolSlots).keys()].filter(i => f[poseFloats + i * toolFloats + 7] && f[poseFloats + i * toolFloats + 14])
       if (paper) {
         if (!moving) { close(); moving = true }
         queue.push(f)
@@ -486,20 +490,20 @@ export async function createEngine() {
         if (soft > 1.6) heavy = Math.max(heavy, Math.min(72, soft * soft * 2 + soft * 3) / 16)
       } else {
         // Shadows from tools well above the sheet are far softer than 4 pixels.
-        const soft = lit.every(i => f[poseFloats + i * 16 + 2] / f[8] * f[11] * width > 9 && f[poseFloats + i * 16 + 10] / f[8] * f[11] * width > 9)
+        const soft = lit.every(i => f[poseFloats + i * toolFloats + 2] / f[8] * f[11] * width > 9 && f[poseFloats + i * toolFloats + 10] / f[8] * f[11] * width > 9)
           && !f[22]
         const size = soft ? coarse : 1
         if (moving || size !== cell || (open ?? queue[0]) && !same(open ?? queue[0], f)) { moving ? flush() : close(); cell = size }
         const prev = queue.at(-1)
         // Nothing moves in the light: lengthen the previous step.
-        if (prev && !moves(prev, lit) && !moves(f, lit) && prev.subarray(poseFloats).every((v, i) => v === f[poseFloats + i] || !lit.includes(i >> 4) && !prev[poseFloats + (i & ~15) + 14])) { prev[13] += f[13]; continue }
+        if (prev && !moves(prev, lit) && !moves(f, lit) && prev.subarray(poseFloats).every((v, i) => v === f[poseFloats + i] || !lit.includes(Math.floor(i / toolFloats)) && !prev[poseFloats + i - i % toolFloats + 14])) { prev[13] += f[13]; continue }
         queue.push(f)
       }
       if (queue.length === capacity) flush()
     }
   }
   const same = (a, b) => a.subarray(0, 28).every((v, i) => v === b[i] || i === 13 || i === 14)
-  const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * 16; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] })
+  const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * toolFloats; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] || f[o + 16] !== f[o + 17] })
 
   // The sheet in its trays: a list of [from, to, development, seconds], where
   // from and to are shapes of bath.js.
@@ -561,7 +565,7 @@ export async function createEngine() {
   // Another photograph on the film in the enlarger. It shows after the film has
   // been developed again with restock().
   const add = (source, tone, clean) => negative.load(source, 0, 0, tone, true, clean)
-  return { ready, device, kit, load, add, restock, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
+  return { ready, device, kit, plants, load, add, restock, filter, clear, expose, commit, work, soak, develop, exportPNG, grain, note, negative,
     // Milliseconds of typical GPU time still to go.
     get left() { return jobs.reduce((t, j) => t + (j.rows - j.row) * j.each, 0) + (queue.length + (group?.list.length ?? 0)) * 12 + (open ? 12 : 0) },
     get idle() { return !jobs.length && !queue.length && !open && !group && !joiner?.list.length },

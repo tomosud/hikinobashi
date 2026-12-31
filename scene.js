@@ -2,6 +2,7 @@
 // the exposure, so shadows, focus and falloff on screen are the ones printed.
 // World units are paper widths: x right, y toward you, z up.
 import { frameFloats, opticsWGSL, shapes, toolSlots } from './optics.js'
+import { firstKind } from './plants.js'
 import { packFrame } from './engine.js'
 import { bathWGSL, Sheet } from './bath.js'
 import { closeUp, lookAt, surfaceWGSL, warpHeight, warpSlope } from './surface.js'
@@ -29,6 +30,9 @@ struct Scene {
 @group(0) @binding(4) var print: texture_2d<f32>;
 @group(0) @binding(5) var fine: sampler;
 @group(0) @binding(6) var<storage,read> magnify: array<vec4f>;
+@group(0) @binding(7) var plantEdge: texture_2d_array<f32>;
+@group(0) @binding(8) var plantSoft: texture_2d_array<f32>;
+@group(0) @binding(9) var plantSmp: sampler;
 fn toolAt(i: i32) -> Tool { return scene.frame.tools[i]; }
 const FAR = 40.0;
 const CLOSE = ${closeUp};
@@ -271,13 +275,13 @@ struct V { @builtin(position) at: vec4f, @location(0) @interpolate(flat) id: u32
   let k = i/6u; let q = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(-1,1),vec2f(1,-1),vec2f(1,1))[i%6u];
   var c = vec3f(q,1); if (k%2u == 1u) { c = vec3f(q.x,-q.y,-1.0); }
   if (k/2u == 1u) { c = c.zxy; } else if (k/2u == 2u) { c = c.yzx; }
-  let box = boundsOf(kind); let q2 = (mix(box.xy,box.zw,c.xy*.5+.5))*tool.a.w+c.xy*.008;
-  let p = tool.a.xyz+vec3f(tool.b.x*q2.x-tool.b.y*q2.y,tool.b.y*q2.x+tool.b.x*q2.y,tool.b.z*.5+c.z*(tool.b.z*.5+.006));
+  let box = boundsOf(kind); let q2 = (mix(box.xy,box.zw,c.xy*.5+.5))*extent(kind,tool.a.w)+c.xy*.008; let thick = tool.b.z*select(1.0,max(1.0,tool.a.w),kind >= ${firstKind});
+  let p = tool.a.xyz+vec3f(tool.b.x*q2.x-tool.b.y*q2.y,tool.b.y*q2.x+tool.b.x*q2.y,thick*.5+c.z*(thick*.5+.006));
   return V(clip(p),id,p);
 }
 fn solid(p: vec3f, tool: Tool, thin: f32) -> f32 {
   let kind = i32(tool.b.w); let q = p-tool.a.xyz;
-  let local = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x)/tool.a.w;
+  let own = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x); let local = own/tool.a.w;
   let th = tool.b.z*.5; let z = abs(q.z-th);
   if (kind == 7) {
     let d = handOutline(local)*tool.a.w; let r = th*.98;
@@ -285,21 +289,48 @@ fn solid(p: vec3f, tool: Tool, thin: f32) -> f32 {
     return max(length(e)-r,d);
   }
   let r = min(.0015,th*.6);
-  let e = vec2f(blade(kind,local,tool.a.w)*tool.a.w+r,z-th+r);
+  let e = vec2f(cut(kind,own,tool.a.w,0.0)+r,z-th+r);
   var d = min(max(e.x,e.y),0.0)+length(max(e,vec2f(0)))-r;
   if (kind == 3 || kind == 4) { d = min(d,length(vec2f(max(0.0,(wire(kind,local)+.0018)*tool.a.w),z))-max(.0018*tool.a.w,thin)); }
   return d;
 }
 struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
+// A plant is three thin layers, met one after the other by the line of sight.
+fn plant(id: u32, tool: Tool, ray: vec3f) -> Out {
+  var f = scene.frame.pose; let kind = i32(tool.b.w); let up = plantLayers(kind); let eye = scene.eye.xyz;
+  var colour = vec3f(0); var cover = 0.0; var far = -1.0; let chosen = i32(id) == i32(scene.extra.w);
+  let raised = smoothstep(.008,.07,tool.a.z); let s = vec3f(-1.5,-1.3,2.1); let scale = tool.a.w;
+  for (var i=0; i<3; i++) {
+    let layer = select(i,2-i,ray.z < 0.0);
+    let t = (tool.a.z+up[layer]*scale+.0008-eye.z)/ray.z; if (t < .02 || abs(ray.z) < .01) { continue; }
+    let p = eye+ray*t; let q = p.xy-tool.a.xy; let local = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x)/scale;
+    if (any(abs(local) > vec2f(.44))) { continue; }
+    let here = plantAt(kind,local); let d = here[layer]*scale; let pixel = t*scene.eye.w/max(.2,abs(ray.z));
+    let alpha = 1.0-smoothstep(-pixel*.6,pixel*.6,d); if (alpha < .01) { continue; }
+    // The edges curl down a little, so the blades catch the light unevenly.
+    let e = .0012; let g = vec2f(plantAt(kind,local+vec2f(e,0))[layer]-plantAt(kind,local-vec2f(e,0))[layer],plantAt(kind,local+vec2f(0,e))[layer]-plantAt(kind,local-vec2f(0,e))[layer])/(2.0*e);
+    let bent = g*exp(d/(.007*scale))*.75+(here.w-.5)*.12; let n = normalize(vec3f(tool.b.x*bent.x-tool.b.y*bent.y,tool.b.y*bent.x+tool.b.x*bent.y,1));
+    let albedo = mix(vec3f(.05,.06,.045),vec3f(.17,.20,.12),here.w);
+    var c = albedo*(ambient(p,n,&f,i32(id))*1.25+projected(p,n,&f,i32(id),12)*2.2);
+    let gloss = pow(saturate(dot(n,normalize(normalize(s-p)-ray))),24.0); c += SAFE*scene.room.y*gloss*.10+vec3f(scene.room.z*gloss*.08);
+    let rim = 1.0-smoothstep(0.0,max(.0016*scale,pixel*1.6),-d);
+    c += vec3f(select(.03,.10,chosen))*rim*(raised+f32(chosen)*.4)*(1.0-scene.room.z*.6);
+    let a = alpha*mix(1.0,mix(.30,.72,rim),raised);
+    colour += c*a*(1.0-cover); cover += a*(1.0-cover); if (far < 0.0) { far = t; }
+  }
+  if (cover < .02) { discard; }
+  let at = clip(eye+ray*far); return Out(vec4f(colour,cover),at.z/at.w);
+}
 @fragment fn fs(v: V, @builtin(front_facing) front: bool) -> Out {
   var f = scene.frame.pose; let tool = scene.frame.tools[v.id];
+  if (i32(tool.b.w) >= ${firstKind}) { return plant(v.id,tool,normalize(v.p-scene.eye.xyz)); }
   let ray = normalize(v.p-scene.eye.xyz); let start = distance(v.p,scene.eye.xyz);
-  let pixel = scene.eye.w;
+  let pixel = scene.eye.w; let kind0 = i32(tool.b.w);
   var t = start; var best = 1e3; var at = t;
   for (var i=0; i<72; i++) {
     let d = solid(scene.eye.xyz+ray*t,tool,t*pixel*.55);
     if (d/t < best) { best = d/t; at = t; }
-    if (d < t*pixel*.15 || t > start+2.6*max(1.0,tool.a.w)) { break; }
+    if (d < t*pixel*.15 || t > start+2.6*max(1.0,extent(kind0,tool.a.w))) { break; }
     t += max(d*.9,t*pixel*.2);
   }
   let alpha = 1.0-smoothstep(.0,pixel*1.1,best-pixel*.1);
@@ -325,13 +356,18 @@ struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
   // Raised tools are drawn like clear film, so that the picture and the shadow
   // under them stay in sight. In the light they block everything as before.
   let q = p.xy-tool.a.xy;
-  let flat = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x)/tool.a.w;
-  let inside = -blade(kind,flat,tool.a.w)*tool.a.w;
+  let flat = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x);
+  let inside = -cut(kind,flat,tool.a.w,0.0);
   let raised = smoothstep(.008,.07,tool.a.z);
   let rim = 1.0-smoothstep(0.0,max(.0035,at*pixel*2.2),inside);
   let chosen = i32(v.id) == i32(scene.extra.w);
   colour += vec3f(select(.05,.13,chosen))*rim*raised*(1.0-scene.room.z*.6);
-  let cover = alpha*mix(1.0,mix(select(.2,.3,kind == 7),.8,rim),raised);
+  var cover = alpha*mix(1.0,mix(select(.2,.3,kind == 7),.8,rim),raised);
+  if (kind == 8) {
+    // The gradient is a sheet of film, dark at one end.
+    let dark = gradient(flat.y,tool.a.w,.0004,0.0);
+    cover = alpha*mix(mix(.12+.86*dark,.05+.40*dark,raised),.8,rim*.8); colour += vec3f(.02)*(1.0-dark);
+  }
   let c = clip(p);
   return Out(vec4f(colour*cover,cover),c.z/c.w);
 }`
@@ -460,6 +496,7 @@ export function createScene(engine, canvas) {
     ...[2, 3, 4].map(binding => ({ binding, visibility: 2, texture: {} })),
     { binding: 5, visibility: 2, sampler: {} },
     { binding: 6, visibility: 2, buffer: { type: 'read-only-storage' } },
+    ...[7, 8].map(binding => ({ binding, visibility: 2, texture: { viewDimension: '2d-array' } })), { binding: 9, visibility: 2, sampler: {} },
   ] })
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindLayout] })
   const make = (code, label, { blend, cull = 'none', flat = false } = {}) => {
@@ -545,7 +582,7 @@ export function createScene(engine, canvas) {
     const haze = room.beam ? Math.max(0, Math.min(1, view.distance - .8)) * Math.max(0, Math.min(1, (1.4 - view.pitch) / .5)) : 0
     data[head + 14] = haze
     device.queue.writeBuffer(uniforms, 0, data)
-    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }]
+    const group = device.createBindGroup({ layout: bindLayout, entries: [{ buffer: uniforms }, kit.linear, engine.negative.glow.createView(), engine.proof.createView(), engine.print.createView(), fine, { buffer: magnify }, engine.plants.edge.createView(), engine.plants.soft.createView(), kit.linear]
       .map((resource, binding) => ({ binding, resource })) })
     const encoder = device.createCommandEncoder()
     const pass = encoder.beginRenderPass({

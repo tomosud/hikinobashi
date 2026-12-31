@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { layout, noiseCurve, unpack, weightCount } from './enlarge.js'
+import { addsDetail, layout, noiseCurve, unpack, weightCount } from './enlarge.js'
 
 test('the weights fill the network exactly', async () => {
   const file = await readFile(new URL('./models/realesr-general-x4v3.bin', import.meta.url))
@@ -25,4 +25,9 @@ test('noise is measured in quiet blocks, not in detail', () => {
   for (let i = 0; i < 4; i++) assert.ok(Math.abs(curve[i] - .001 * (1 + i)) < 1e-6)
   // Brightnesses the photograph does not have take the nearest one.
   assert.ok(curve.slice(4).every(v => v === curve[3]))
+})
+test('detail is added to photographs with room for it, and only when asked', () => {
+  assert.equal(addsDetail(1200, 800, true), true)
+  assert.equal(addsDetail(1200, 800, false), false)
+  assert.equal(addsDetail(4000, 3000, true), false)
 })

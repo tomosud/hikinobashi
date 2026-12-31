@@ -1,7 +1,7 @@
 // How hands, paper and tools move. A fixed 240 Hz step keeps the feel, and the
 // exposure, independent of display refresh. Lengths are paper widths.
 import { anchorIndex, flatSheet, makeRoom } from './geometry.js'
-import { overlaps } from './optics.js'
+import { extent, overlaps } from './optics.js'
 export const stepMS = 1000 / 240
 const h = stepMS / 1000
 const cross = (ax, ay, bx, by) => ax * by - ay * bx
@@ -23,8 +23,9 @@ export function sway(t, seed) {
 // How quickly each tool follows the hand, how high it is held at first, and
 // how far it can be enlarged.
 const handling = [
-  { rate: 19, hover: .36, grow: 6 }, { rate: 18, hover: .52, grow: 6 }, { rate: 27, hover: .36, grow: 6 }, { rate: 26, hover: .40, grow: 6 },
+  { rate: 19, hover: .36, grow: 6 }, { rate: 18, hover: .52, grow: 14 }, { rate: 27, hover: .36, grow: 6 }, { rate: 26, hover: .40, grow: 6 },
   { rate: 22, hover: 0, grow: 6 }, { rate: 17, hover: 0, grow: 6 }, { rate: 21, hover: .42, grow: 2.4 },
+  { rate: 18, hover: .5, grow: 5 }, { rate: 17, hover: .1, grow: 4 }, { rate: 17, hover: .1, grow: 4 }, { rate: 18, hover: .1, grow: 4 },
 ]
 
 export class Motion {
@@ -43,13 +44,13 @@ export class Motion {
   home(i) {
     const [x, y, angle] = this.shapes[i].rest
     const below = .5 / this.aspect - .3333
-    return { x, y: i === 5 || i === 6 ? y + below : y, angle }
+    return { x, y: this.shapes[i].front ? y + below : y, angle }
   }
   reset(aspect = this.aspect) {
     this.aspect = aspect
     this.tools = this.shapes.map((s, i) => {
       const p = this.home(i)
-      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, goal: { ...p, scale: 1 }, height: 0, hover: handling[i].hover, seed: i * 1.9 }
+      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, spread: 0, vp: 0, goal: { ...p, scale: 1 }, height: 0, hover: handling[i].hover, seed: i * 1.9 }
     })
     this.clearPaper()
     this.held = null
@@ -67,8 +68,9 @@ export class Motion {
     return overlaps({ x, y, angle: at.angle - p.angle, scale: at.scale }, this.shapes[i], .52, .5 / this.aspect + .02)
   }
 
+  size(i) { return extent(this.shapes[i].kind, this.tools[i].scale) }
   grabTool(i, x, y) {
-    const t = this.tools[i], [lx, ly] = turn(-t.angle, (x - t.x) / t.scale, (y - t.y) / t.scale)
+    const t = this.tools[i], size = this.size(i), [lx, ly] = turn(-t.angle, (x - t.x) / size, (y - t.y) / size)
     this.held = { tool: i, lx, ly, x, y }
     this.still = false
   }
@@ -102,7 +104,7 @@ export class Motion {
   // says that the pointer is over the sheet, wherever the tool itself is.
   point(x, y, z = 0, dx = 0, dy = 0, on = false) { if (this.held) Object.assign(this.held, { x, y, z, dx, dy, on }) }
   range(i, scale) {
-    const wide = this.shapes[i].reach * Math.max(0, scale - 1)
+    const wide = this.shapes[i].reach * Math.max(0, extent(this.shapes[i].kind, scale) - 1)
     return [1.1 + wide, -.85 - wide, .95 + .5 / this.aspect + wide]
   }
   // spot: where the pointer meets the board, to put the tool down right there.
@@ -121,7 +123,7 @@ export class Motion {
     if (q.on || this.over(t.goal.x, t.goal.y) || this.covers(q.tool, t.goal)) return
     t.height = 0
     if (!spot) return
-    const [ox, oy] = turn(t.angle, q.lx * t.scale, q.ly * t.scale)
+    const size = this.size(q.tool), [ox, oy] = turn(t.angle, q.lx * size, q.ly * size)
     t.goal.x = limit(spot[0] - ox, -side, side); t.goal.y = limit(spot[1] - oy, back, front)
   }
   setHeight(i, z) { const t = this.tools[i]; t.height = t.hover = limit(z, 0, this.ceiling); this.still = false }
@@ -152,9 +154,9 @@ export class Motion {
     }
     const q = this.held
     this.tools.forEach((t, i) => {
-      const held = q?.tool === i, g = t.goal, rate = handling[i].rate
+      const held = q?.tool === i, g = t.goal, rate = handling[i].rate, size = this.size(i)
       if (held) {
-        const [sx, sy] = sway(this.time, t.seed), [ox, oy] = turn(t.angle, q.lx * t.scale, q.ly * t.scale)
+        const [sx, sy] = sway(this.time, t.seed), [ox, oy] = turn(t.angle, q.lx * size, q.ly * size)
         const up = t.z - (q.z ?? t.z), dx = q.dx ?? 0, dy = q.dy ?? 0
         g.x = q.x + dx * up + sx - ox; g.y = q.y + dy * up + sy - oy
         if (!q.hand) { const [side, back, front] = this.range(i, t.scale); g.x = limit(g.x, -side, side); g.y = limit(g.y, back, front) }
@@ -167,11 +169,18 @@ export class Motion {
       [t.y, t.vy] = settle(t.y, t.vy, t.y + (g.y - t.y) * k, held ? rate : 13)
       if (held) {
         // Inertia swings the free end around the fingers.
-        const [rx, ry] = turn(t.angle, -q.lx * t.scale, -q.ly * t.scale)
+        const [rx, ry] = turn(t.angle, -q.lx * size, -q.ly * size)
         t.va -= .5 * cross(rx, ry, t.vx - ux, t.vy - uy) / (rx * rx + ry * ry + .03)
       }
       [t.angle, t.va] = settle(t.angle, t.va, g.angle, held ? 15 : 20);
       [t.scale, t.vs] = settle(t.scale, t.vs, g.scale, 18)
+      if (this.shapes[i].endless) {
+        // Over the sheet it covers everything around it. On the table it is a card.
+        const all = t.height > 0 || this.covers(i) ? 1 : 0;
+        [t.spread, t.vp] = settle(t.spread, t.vp, all, 16)
+        if (!all && t.spread < 1e-4) t.spread = t.vp = 0
+        near(t.spread - all, t.vp)
+      }
       const was = t.z, z = Math.min(this.ceiling, t.height + (held && !q.hand ? (t.height ? .008 : .035) : 0));
       [t.z, t.vz] = settle(t.z, t.vz, z, held ? 13 : 10)
       if (t.z < 0) { t.z = 0; t.vz = 0 }
@@ -215,6 +224,6 @@ export class Motion {
     if (this.cache) return this.cache
     const p = this.paper, { stop, ...optics } = this.optics
     return this.cache = { ...optics, aperture: 4 * 2 ** (stop / 2), x: p.x, y: p.y, angle: p.angle, bend: [...p.bend],
-      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle })) }
+      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle, spread: t.spread })) }
   }
 }

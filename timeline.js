@@ -11,6 +11,7 @@ export function between(a, b, t) {
     if (p === q) return p
     const r = {}
     for (const key of ['x', 'y', 'z', 'scale', 'angle']) r[key] = mix(p[key], q[key], t)
+    r.spread = mix(p.spread ?? 0, q.spread ?? 0, t)
     return r
   })
   return s
@@ -29,7 +30,7 @@ function apart(a, b) {
   a.tools.forEach((p, i) => {
     const q = b.tools[i]
     // Shadows of a tool near the lens move several times as far.
-    if (p !== q) d += 4 * (Math.hypot(q.x - p.x, q.y - p.y) + Math.abs(q.z - p.z) + (Math.abs(q.angle - p.angle) * p.scale + Math.abs(q.scale - p.scale)))
+    if (p !== q) d += 4 * (Math.hypot(q.x - p.x, q.y - p.y) + Math.abs(q.z - p.z) + (Math.abs(q.angle - p.angle) * p.scale + Math.abs(q.scale - p.scale) + Math.abs((q.spread ?? 0) - (p.spread ?? 0))))
   })
   return d
 }
