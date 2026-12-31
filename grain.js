@@ -17,6 +17,7 @@ import { paperMM } from './optics.js'
 const L = [0, 1, 2]
 export const levels = 17, levelStep = .15 // of print density in the table below
 export { cloudSigma }
+export const silverBase = .0232 // density of black-and-white paper without any silver
 export const silverSigma = .8 // of a clump of silver in the film
 export const paper = {
   // Lattices as [cells, µm]. One crystal in each cell, anywhere inside it.
@@ -32,6 +33,11 @@ export const paper = {
   droplet: .1,   // mean radius of a droplet of coupler
   dye: .75,      // absorption through the middle of a full droplet, base e
   silver: .3,    // mean radius of a developed grain, black-and-white
+  // How far the surface rises over a fully dyed place, µm, from cyan on top to
+  // yellow at the bottom. A droplet takes up the rest of the developer as it
+  // turns to dye. That is about a tenth of nearly 1 µm of oil in a layer, and
+  // the gelatin above evens it out. And over a grain of silver.
+  rise: [.04, .025, .012], bump: .025,
   most: 2.65,    // absorption of one pass at the maximum density, base e
 }
 const chord = a => a < 1e-3 ? a * 2 / 3 : 1 - 2 * (1 - (1 + a) * Math.exp(-a)) / (a * a)
@@ -286,12 +292,14 @@ fn poisson(mean: f32, u: f32) -> i32 {
   loop { if (u <= sum || n >= 40) { break; } n++; p *= mean/f32(n); sum += p; }
   return n;
 }
+// Slopes which the grain gives the surface, x and y. Left here by magnified().
+var<private> BUMPS: vec2f;
 // Absorption of one dye layer at a place, base e: as clouds, and as droplets.
 // blur: how fast things soften with their depth in the layer, µm. off: how much
 // the whole layer is out of focus, µm. Then no droplets can be told apart.
 fn dyeLayer(q: Place, c: u32, p: f32, foot: f32, blur: f32, off: f32, seed: u32) -> vec2f {
   let n = select(9,3,c == 2u); let um = select(10,5,c == 2u); let cell = lattice(q,n,um); let scale = f32(n)/f32(um);
-  var spots: array<vec4f,16>; var count = 0; var total = 0.0;
+  var spots: array<vec4f,16>; var count = 0; var total = 0.0; var lean = vec2f(0);
   // Nothing reaches further than one and a half cells: sixteen of them do.
   let first = select(vec2i(-2),vec2i(-1),cell.part > vec2f(.5));
   for (var j=first.y; j<first.y+4; j++) { for (var i=first.x; i<first.x+4; i++) {
@@ -304,10 +312,11 @@ fn dyeLayer(q: Place, c: u32, p: f32, foot: f32, blur: f32, off: f32, seed: u32)
       // Crystals are not all alike, and neither are their clouds.
       let s = vec4f(vec2f(f32(i),f32(j))+r.xy-cell.part,w,${paper.dose.toFixed(2)}*(.65+.7*fract(r.w*61.0))*w*part);
       let d = dot(s.xy,s.xy); let near = d*.44444;
-      spots[count] = s; count++; if (near < 1.0) { total += s.w*exp(-.5*d*w/CLOUD2)*(1.0-near*near*near*near); }
+      spots[count] = s; count++; if (near < 1.0) { let e = s.w*exp(-.5*d*w/CLOUD2)*(1.0-near*near*near*near); total += e; lean += s.xy*(e*w/CLOUD2); }
     }
   }}
   if (count == 0) { return vec2f(0); }
+  BUMPS += lean*(exp(-total)*scale*array<f32,3>(${paper.rise.join(',')})[c]);
   let smooth_ = ${cloudStrength.toFixed(5)}*thinner(off*scale,p)*(1.0-exp(-total));
   let show = 1.0-smoothstep(.05,.13,foot); if (show <= 0.0 || off > 0.0) { return vec2f(smooth_,0); }
   // Droplets of oil with coupler, five cells to the micrometre. They lie all
@@ -331,12 +340,17 @@ fn dyeLayer(q: Place, c: u32, p: f32, foot: f32, blur: f32, off: f32, seed: u32)
 fn silverLayer(q: Place, l: f32, foot: f32, seed: u32) -> f32 {
   let grid = lattice(q,5,3); let mean = l/${silverArea.toFixed(5)}*.36; var light = 1.0;
   for (var j=-1; j<=1; j++) { for (var i=-1; i<=1; i++) {
-    let c = grid.index+vec2i(i,j); let number = poisson(mean,speck(c,seed+48u).x);
-    for (var k=0; k<number; k++) {
+    let c = grid.index+vec2i(i,j); let u = speck(c,seed+48u).x; var p = exp(-mean); var sum = p;
+    for (var k=0; k<24; k++) {
+      // As many as poisson(mean,u). Where the density changes the last one gets
+      // smaller until it is gone, so none is cut through.
+      let grown = saturate((u-sum)*12.0+.5); if (grown <= 0.0) { break; } p *= mean/f32(k+1); sum += p;
       let r = speck(c,seed+50u+u32(k)*8u); let d = (vec2f(f32(i),f32(j))+r.xy-grid.part)*.6;
       let far = length(d); if (far > .56) { continue; }
       let a = atan2(d.y,d.x); let turn = fract(r.w*vec2f(1.0,257.0))*6.2831853;
-      let edge = ${paper.silver}*(.7+.6*r.z)*(1.0+.22*sin(2.0*a+turn.x)+.14*sin(3.0*a+turn.y));
+      let edge = ${paper.silver}*sqrt(grown)*(.7+.6*r.z)*(1.0+.22*sin(2.0*a+turn.x)+.14*sin(3.0*a+turn.y));
+      // A smooth mound, bump µm high, which ends where the search for grains does.
+      let mound = 1.0-far*far/.3136; BUMPS -= d*(mound*mound*grown*${(6 * paper.bump / .3136).toFixed(4)});
       light *= 1.0-.97*smoothstep(.6*foot+.004,-.6*foot-.004,far-edge);
     }
   }}
@@ -365,7 +379,7 @@ fn tint(amount: vec3f) -> vec3f {
 }
 // print: colour of the picture here, 0 to 1. foot: size of a screen pixel, µm.
 fn magnified(print: vec3f, uv: vec2f, q: Place, foot: f32) -> vec3f {
-  let info = grainAt(0u); if (foot > max(info.z,1.0)*2.5) { return print; }
+  BUMPS = vec2f(0); let info = grainAt(0u); if (foot > max(info.z,1.0)*2.5) { return print; }
   let at = vec2f(q.whole)+q.part; let seed = (u32(grainAt(1u).w)+1024u)*4096u; let pitch = info.z;
   var d = -log(clamp(print,vec3f(.0005),vec3f(1)))/2.302585; var film = vec3f(0); var change = vec3f(0);
   for (var n=0u; n<u32(info.y); n++) { film += filmGrain(uv,n,foot); }
@@ -381,12 +395,14 @@ fn magnified(print: vec3f, uv: vec2f, q: Place, foot: f32) -> vec3f {
   let power = max(0.0,.3930/(foot*foot)-1.0/(pitch*pitch));
   let close = 1.0-smoothstep(select(.35,.75,info.w > .5),select(.7,1.3,info.w > .5),foot); var here = vec3f(0); var soft = once;
   if (info.w < .5) {
-    if (close < 1.0) { let a = l.g*${silverArea.toFixed(5)}; soft = once*exp(finer(at,pitch,.45*foot,seed+257u).x*sqrt(a)-.5*a*power); }
+    // The paper itself is no silver: its colour lies evenly under the grains.
+    let silver = max(0.0,l.g-${((silverBase - Math.log10(.985)) * 1.1512925).toFixed(5)});
+    if (close < 1.0) { let a = silver*${silverArea.toFixed(5)}; soft = once*exp(finer(at,pitch,.45*foot,seed+257u).x*sqrt(a)-.5*a*power); }
     if (close > 0.0) {
       for (var k=0; k<4; k++) {
-        let o = (vec2f(f32(k&1),f32(k>>1))-.5)*foot*.5; here += silverLayer(moved(q,o),l.g,foot*.5,seed+512u)*vec3f(.25);
+        let o = (vec2f(f32(k&1),f32(k>>1))-.5)*foot*.5; here += silverLayer(moved(q,o),silver,foot*.5,seed+512u)*vec3f(.25);
       }
-      here *= once/max(1e-6,once.g);
+      here *= once/max(1e-6,exp(-silver)); BUMPS *= .25*close;
     }
     return clamp(once*mix(soft,here,close),vec3f(0),vec3f(1));
   }
@@ -416,6 +432,7 @@ fn magnified(print: vec3f, uv: vec2f, q: Place, foot: f32) -> vec3f {
       for (var c=0u; c<3u; c++) { let layer = dyeLayer(m,c,p[c],foot,.65*slant,select(1.1*slant,0.0,c == 1u),seed+1024u); x[c] = layer.x+layer.y; }
       here += exp(whole-tint(a+x)+sharp)/f32(samples);
     }
+    BUMPS *= close/f32(samples);
   }
   return clamp(once*once*mix(soft,here,close),vec3f(0),vec3f(1));
 }

@@ -4,12 +4,13 @@
 import { settle, stepMS } from './motion.js'
 
 export const trays = {
-  gap: 1.36,    // from the middle of one tray to the next
+  gap: 1.36,    // from the middle of one tray to the next, for a sheet lying lengthwise
   depth: .07,   // liquid above the bottom of a tray
   rim: .05,     // the wall, above the liquid
   margin: .085, // free space around a sheet lying in a tray
 }
 const h = stepMS / 1000
+export const quarters = [[1, 0], [0, 1], [-1, 0], [0, -1]] // cosine and sine
 const hover = .34, droop = .3, sag = .34
 const limit = (v, a, b) => Math.max(a, Math.min(b, v))
 const smooth = t => { t = limit(t, 0, 1); return t * t * (3 - 2 * t) }
@@ -27,9 +28,13 @@ export function hang(s, z, slope, bend, floor = -trays.depth) {
 
 export class Sheet {
   constructor(aspect = 1.5) { this.lay(aspect) }
-  // Flat on the bottom of the developer tray.
-  lay(aspect = this.aspect) {
-    this.aspect = aspect
+  // Flat on the bottom of the developer tray. quarter: by how many quarter turns
+  // it lies clockwise. The trays stand the same way. From here on u goes to the
+  // right in the tray and v toward you, however the sheet itself is turned.
+  lay(aspect = this.aspect, quarter = 0) {
+    this.aspect = aspect; this.quarter = (quarter % 4 + 4) % 4
+    const [w, h] = this.quarter % 2 ? [1 / aspect, 1] : [1, 1 / aspect]
+    this.wide = w / 2; this.deep = h / 2; this.gap = trays.gap - 1 + w
     this.angle = this.va = this.slope = this.vs = this.bend = this.vb = 0
     this.z = -trays.depth; this.vz = 0; this.trim = 0
     this.tray = 0; this.held = null; this.even = this.over = false; this.time = 0
@@ -37,9 +42,11 @@ export class Sheet {
     this.cache = null
   }
   // Half the paper's length across the side that is held.
-  get half() { return .5 * Math.abs(this.side[0]) + .5 / this.aspect * Math.abs(this.side[1]) }
+  get half() { return this.wide * Math.abs(this.side[0]) + this.deep * Math.abs(this.side[1]) }
+  // A point of the tray's right and front, on the sheet as it was exposed.
+  own(x, y) { const [c, s] = quarters[this.quarter]; return [c * x + s * y, c * y - s * x] }
   // Where the middle of the held side is when the sheet lies in a tray.
-  rest(tray) { return [tray * trays.gap + this.side[0] * this.half, this.side[1] * this.half] }
+  rest(tray) { return [tray * this.gap + this.side[0] * this.half, this.side[1] * this.half] }
   get lying() { return !this.held && this.z < -trays.depth + .002 }
   get level() { return this.held ? this.point(...this.held.at)[2] : this.z }
 
@@ -57,7 +64,7 @@ export class Sheet {
       const [gx, gy] = ground(z), [x, y] = turn(-this.angle, gx - this.x, gy - this.y), [ex, ey] = this.side
       const out = -(x * ex + y * ey), t = -x * ey + y * ex, all = hang(2 * this.half, this.z, this.slope, this.bend)[0]
       const s = out / all * 2 * this.half, u = (this.half - s) * ex - t * ey, v = (this.half - s) * ey + t * ex
-      found = Math.abs(u) < .52 && Math.abs(v) < .5 / this.aspect + .02 ? [limit(u, -.5, .5), limit(v, -.5 / this.aspect, .5 / this.aspect)] : null
+      found = Math.abs(u) < this.wide + .02 && Math.abs(v) < this.deep + .02 ? [limit(u, -this.wide, this.wide), limit(v, -this.deep, this.deep)] : null
       if (!found) return null
       z = Math.max(0, this.point(...found)[2])
     }
@@ -66,7 +73,7 @@ export class Sheet {
   grab(u, v) {
     if (this.lying) {
       // Fingers hold the nearest side, or a corner when that is close.
-      const x = u / .5, y = v * 2 * this.aspect
+      const x = u / this.wide, y = v / this.deep
       let a = Math.sign(x) * Math.abs(x) ** 4, b = Math.sign(y) * Math.abs(y) ** 4
       if (Math.abs(x) < .2 && Math.abs(y) < .2) { a = this.tray ? 1 : -1; b = 0 }
       const n = Math.hypot(a, b)
@@ -80,14 +87,14 @@ export class Sheet {
   }
   aim(x, y) {
     if (!this.held) return
-    const below = .5 / this.aspect
-    this.held.x = limit(x, -.9, trays.gap + .9); this.held.y = limit(y, -below - .35, below + .35)
+    const below = this.deep
+    this.held.x = limit(x, -.9, this.gap + .9); this.held.y = limit(y, -below - .35, below + .35)
   }
   lift(d) { this.trim = limit(this.trim + d, -.45, .5) }
   release() {
     if (!this.held) return
     this.held = null; this.trim = 0
-    this.tray = this.middle()[0] > trays.gap / 2 ? 1 : 0
+    this.tray = this.middle()[0] > this.gap / 2 ? 1 : 0
   }
   // Carry it over in one quick, even movement.
   carry(tray) {
@@ -102,18 +109,18 @@ export class Sheet {
   // The hand rises on the way out of a tray and comes down on the way into the
   // next, and never drags the paper through a wall.
   height() {
-    const [x, y] = this.middle(), near = x > trays.gap / 2 ? trays.gap : 0
+    const [x, y] = this.middle(), near = x > this.gap / 2 ? this.gap : 0
     // Carried over, it stays level and high until it is above the next tray.
-    const way = Math.abs(x - this.tray * trays.gap)
+    const way = Math.abs(x - this.tray * this.gap)
     if (this.even && way < .04) this.over = true
     const up = this.even ? this.over ? 0 : .42 : smooth(Math.hypot(x + (this.held?.gx ?? 0) - near, y + (this.held?.gy ?? 0)) / .56)
     let z = -trays.depth + (hover + trays.depth) * up + this.trim
     this.stuck = 0
-    const below = .5 / this.aspect
+    const { wide, deep } = this
     for (let i = 0; i < 24; i++) {
-      const e = i % 6 / 5 - .5, [u, v] = i < 6 ? [e, -below] : i < 12 ? [e, below] : i < 18 ? [-.5, e * 2 * below] : [.5, e * 2 * below]
-      const [px, py, pz] = this.point(u, v), tray = px > trays.gap / 2 ? trays.gap : 0
-      const out = Math.max(Math.abs(px - tray) - .5, Math.abs(py) - below) - trays.margin * .7
+      const e = i % 6 / 2.5 - 1, [u, v] = i < 6 ? [e * wide, -deep] : i < 12 ? [e * wide, deep] : i < 18 ? [-wide, e * deep] : [wide, e * deep]
+      const [px, py, pz] = this.point(u, v), tray = px > this.gap / 2 ? this.gap : 0
+      const out = Math.max(Math.abs(px - tray) - wide, Math.abs(py) - deep) - trays.margin * .7
       if (out <= -.03) continue
       this.stuck = Math.max(this.stuck, smooth((out + .03) / .03) * smooth((trays.rim + .01 - pz) / .03))
       const drop = this.z - hang(this.half - u * this.side[0] - v * this.side[1], this.z, this.slope, this.bend, -9)[1]
@@ -138,7 +145,7 @@ export class Sheet {
     [this.bend, this.vb] = settle(this.bend, this.vb, sag * up, 9)
     if (q) {
       // Lowering the hand above a tray also guides the sheet between its walls.
-      const [mx, my] = this.middle(), ox = mx - (mx > trays.gap / 2 ? trays.gap : 0), room = trays.margin * .12
+      const [mx, my] = this.middle(), ox = mx - (mx > this.gap / 2 ? this.gap : 0), room = trays.margin * .12
       const pull = smooth(-this.trim / .1) * smooth((.5 - Math.hypot(ox, my)) / .15), over = v => pull * (v - limit(v, -room, room))
       q.gx += (over(ox) - q.gx * (1 - pull)) * h * 5; q.gy += (over(my) - q.gy * (1 - pull)) * h * 5;
       [q.px, q.vx] = settle(q.px, q.vx, q.x - q.gx, 20 - 17 * wait);
@@ -158,22 +165,22 @@ export class Sheet {
     return true
   }
   get moving() { const [x, y] = this.rest(this.tray); return this.x !== x || this.y !== y || this.z !== -trays.depth || this.angle !== 0 }
-  // Everything the shaders need, as three vectors.
+  // Everything the shaders need, as four vectors.
   shape() {
-    return this.cache ?? [this.x, this.y, this.angle, this.z, ...this.side, this.slope, this.bend, this.half, trays.depth, trays.gap, this.aspect]
+    return this.cache ?? [this.x, this.y, this.angle, this.z, ...this.side, this.slope, this.bend, this.half, trays.depth, this.gap, this.aspect, ...quarters[this.quarter], this.wide, this.deep]
   }
   // Entirely under in the stop bath, also while a finger is still on it.
   get drowned() {
-    const below = .5 / this.aspect
-    return [[-.5, -below], [.5, -below], [-.5, below], [.5, below]].every(p => {
+    const { wide, deep } = this
+    return [[-wide, -deep], [wide, -deep], [-wide, deep], [wide, deep]].every(p => {
       const [x, y, z] = this.point(...p)
-      return z < -.012 && Math.abs(x - trays.gap) < .5 + trays.margin && Math.abs(y) < below + trays.margin
+      return z < -.012 && Math.abs(x - this.gap) < wide + trays.margin && Math.abs(y) < deep + trays.margin
     })
   }
 }
 
 export const bathWGSL = /* wgsl */`
-struct Carry { at: vec4f, hold: vec4f, tray: vec4f } // x y angle height | side slope bend | half depth gap aspect
+struct Carry { at: vec4f, hold: vec4f, tray: vec4f, way: vec4f } // x y angle height | side slope bend | half depth gap aspect | cos sin of its quarter turns, half its width and depth as it lies
 // Way out from the held side, height, and slope there. See hang().
 fn hang(s: f32, c: Carry) -> vec3f {
   let a = c.hold.z; let k = max(.02,c.hold.w); let floor = -c.tray.y;
@@ -185,7 +192,7 @@ fn hang(s: f32, c: Carry) -> vec3f {
   return vec3f(p.x+s-rest,max(floor,c.at.w+p.y),0);
 }
 fn carried(uv: vec2f, c: Carry) -> array<vec3f,2> {
-  let q = (uv-.5)*vec2f(1.0,1.0/c.tray.w); let e = c.hold.xy; let g = vec2f(-e.y,e.x);
+  let o = (uv-.5)*vec2f(1.0,1.0/c.tray.w); let q = vec2f(c.way.x*o.x-c.way.y*o.y,c.way.y*o.x+c.way.x*o.y); let e = c.hold.xy; let g = vec2f(-e.y,e.x);
   let h = hang(c.tray.x-dot(q,e),c); let l = -h.x*e+dot(q,g)*g;
   let cs = cos(c.at.z); let sn = sin(c.at.z);
   let n = -e*sin(h.z);

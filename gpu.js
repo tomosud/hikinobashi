@@ -101,21 +101,30 @@ export function createKit(device) {
 }`
   // Gaussian of any width. Wide ones run on a reduced copy, where the kernel
   // still spans several samples. The caller interpolates the result.
+  // The caller destroys what is in 'trash' in the end, and give() lets the next
+  // step use one of these again: making new ones costs more than the blur.
+  const take = (trash, w, h) => {
+    const i = trash.free?.findIndex(t => t.width === w && t.height === h) ?? -1
+    if (i >= 0) return trash.free.splice(i, 1)[0]
+    const t = texture(w, h); trash.push(t); return t
+  }
+  const give = (trash, ...list) => { (trash.free ??= []).push(...list) }
   function blur(encoder, source, sigma, trash) {
     let input = source, s = sigma
     while (s > 5 && Math.min(input.width, input.height) > 32) {
-      const half = texture(input.width >> 1, input.height >> 1)
-      trash.push(half)
+      const half = take(trash, input.width >> 1, input.height >> 1)
       compute(encoder, 'Reduce', reduceCode, [level(input, 0), half, linear], half.width, half.height)
+      if (input !== source) give(trash, input)
       s = Math.sqrt(Math.max(.25, (s * s - .75) / 4)); input = half
     }
-    const u = uniform([s, 0, 0, 0]), a = texture(input.width, input.height), b = texture(input.width, input.height)
-    trash.push(u, a, b)
+    const u = uniform([s, 0, 0, 0]), a = take(trash, input.width, input.height), b = take(trash, input.width, input.height)
+    trash.push(u)
     compute(encoder, 'Blur x', blurCode(0), [level(input, 0), a, u], a.width, a.height)
     compute(encoder, 'Blur y', blurCode(1), [a, b, u], a.width, a.height)
+    give(trash, a); if (input !== source) give(trash, input)
     return b
   }
-  return { warm, reduceCode, device, linear, compute, texture, buffer, uniform, level, buildMips, blur, pipeline }
+  return { warm, reduceCode, device, linear, compute, texture, buffer, uniform, level, buildMips, blur, take, give, pipeline }
 }
 export const mipCount = (w, h) => 1 + Math.floor(Math.log2(Math.max(w, h)))
 export function halfFloats(values) {

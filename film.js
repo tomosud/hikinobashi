@@ -258,13 +258,30 @@ export function prepareFilm(profile) {
   }
 }
 
+// Colour paper is brightened: its white resin holds a dye which turns ultraviolet
+// into blue light. Two of the measured papers show it, with a b* of -2.5 and
+// -3.8. The curves of the others leave it out, so there it is added until the
+// paper is as blue: 1 to 5 units of b* is what a maker aims for (US 6,521,399 B1).
+export const paperBlue = -3
+const glow = wavelengths.map(nm => Math.exp(-.5 * ((nm - 444) / (nm < 444 ? 14 : 32)) ** 2))
+const toZ = [.0193339, .119192, .9503041], cubic = t => t > .008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116
+export const blueOf = rgb => 200 * (cubic(rgb.reduce((t, v, k) => t + v * luma[k], 0)) - cubic(rgb.reduce((t, v, k) => t + v * toZ[k], 0) / D65[2]))
+function brighten(base, known) {
+  const lit = a => base.map((v, i) => -Math.log10(10 ** -v + a * glow[i]))
+  const blue = a => { const b = lit(a); return blueOf(L.map(k => over(i => known[i] ? printWeights[k][i] * 10 ** -b[i] : 0))) }
+  if (blue(0) < paperBlue + 1) return base
+  let low = 0, high = .5
+  for (let n = 0; n < 30; n++) { const a = (low + high) / 2; if (blue(a) > paperBlue) low = a; else high = a }
+  return lit(low)
+}
+
 export function preparePaper(profile) {
   const data = profile.data ?? profile
   const size = data.log_exposure.length
   const sensitivity = L.map(c => data.log_sensitivity.map(r => r[c] == null ? 0 : 10 ** r[c]))
   const dyes = data.channel_density.map(r => r.map(v => v ?? 0))
-  const base = data.base_density.map(v => v ?? 0)
   const known = wavelengths.map((_, i) => data.base_density[i] != null && data.channel_density[i].some(v => v != null))
+  const bare = data.base_density.map(v => v ?? 0), base = profile.info?.support === 'paper' ? brighten(bare, known) : bare
   const curves = new Float32Array(size * 4)
   for (let i = 0; i < size; i++) for (const c of L) curves[i * 4 + c] = Math.max(0, data.density_curves[i][c])
   const develop = logH => L.map(c => Math.max(0, lookup(data, c, logH[c])))
@@ -273,7 +290,8 @@ export function preparePaper(profile) {
   // Reversal paper is white where it got the most light, not the least.
   const reversal = profile.info?.type === 'positive'
   const white = seen(printWeights, develop(Array(3).fill(reversal ? 9 : -9)))
-  const gain = .955 / (white[0] * luma[0] + white[1] * luma[1] + white[2] * luma[2])
+  // As light as the display can show it without losing its tint.
+  const gain = Math.min(.955 / (white[0] * luma[0] + white[1] * luma[1] + white[2] * luma[2]), 1 / Math.max(...white))
   return { data, size, sensitivity, reversal, dyes, base, known, curves, develop, gain,
     range: [data.log_exposure[0], data.log_exposure[size - 1]],
     view: d => seen(printWeights, d).map(v => v * gain) }

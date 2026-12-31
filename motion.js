@@ -43,7 +43,8 @@ export class Motion {
 
   home(i) {
     const [x, y, angle] = this.shapes[i].rest
-    const below = .5 / this.aspect - .3333
+    // An upright sheet reaches further to the front.
+    const a = this.paper?.goal.angle ?? 0, below = .5 * Math.abs(Math.sin(a)) + .5 / this.aspect * Math.abs(Math.cos(a)) - .3333
     return { x, y: this.shapes[i].front ? y + below : y, angle }
   }
   reset(aspect = this.aspect) {
@@ -57,10 +58,11 @@ export class Motion {
     this.still = false
   }
   clearPaper() {
-    this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, bend: [...flatSheet], lift: Array(9).fill(0), vb: Array(9).fill(0) }
+    const lay = () => { this.paper = { x: 0, y: 0, angle: 0, vx: 0, vy: 0, va: 0, goal: { x: 0, y: 0, angle: 0 }, bend: [...flatSheet], lift: Array(9).fill(0), vb: Array(9).fill(0) } }
+    if (this.paper) this.around(lay); else lay()
     this.still = false
   }
-  over(x, y) { return Math.abs(x) < .64 && Math.abs(y) < .5 / this.aspect + .14 }
+  over(x, y) { const [u, v] = turn(-this.paper.angle, x, y); return Math.abs(u) < .64 && Math.abs(v) < .5 / this.aspect + .14 }
 
   // Any part of a tool above the sheet counts, however far out its centre is.
   covers(i, at = this.tools[i]) {
@@ -144,6 +146,14 @@ export class Motion {
     const g = this.paper.goal
     g.x = limit(g.x + dx, -.45, .45); g.y = limit(g.y + dy, -.45, .45); g.angle += a; this.still = false
   }
+  // Tools which rest in front of the sheet make room for it.
+  around(change) {
+    const rest = this.tools.map((t, i) => { const h = this.home(i); return this.shapes[i].front && !t.height && Math.hypot(t.goal.x - h.x, t.goal.y - h.y) < 1e-6 })
+    change()
+    rest.forEach((at, i) => { if (at) Object.assign(this.tools[i].goal, this.home(i)) })
+  }
+  // A quarter turn clockwise, in one calm movement.
+  turnPaper() { const p = this.paper; if (this.held?.paper) return; this.around(() => { p.goal.angle += Math.PI / 2 }); p.calm = true; this.still = false }
   setOptics(patch) { Object.assign(this.aim, patch); this.still = false }
 
   // Advance one step. Returns false when everything has come to rest.
@@ -208,10 +218,10 @@ export class Motion {
       p.angle += cross(rx, ry, dx, dy) / (rx * rx + ry * ry + spread)
       const [ax, ay] = turn(p.angle, q.lx, q.ly)
       p.x = limit(q.fx - ax, -.45, .45); p.y = limit(q.fy - ay, -.45, .45)
-      p.goal = { x: p.x, y: p.y, angle: p.angle }
+      p.goal = { x: p.x, y: p.y, angle: p.angle }; p.calm = false
     } else {
       for (const [key, v] of [['x', 'vx'], ['y', 'vy'], ['angle', 'va']]) {
-        [p[key], p[v]] = settle(p[key], p[v], p.goal[key], 22)
+        [p[key], p[v]] = settle(p[key], p[v], p.goal[key], p.calm ? 9 : 22)
         near(p[key] - p.goal[key], p[v])
       }
     }
@@ -223,7 +233,7 @@ export class Motion {
       near(v - goal, s)
     })
     this.cache = null
-    if (!energy) this.still = true
+    if (!energy) { this.still = true; p.calm = false }
     return true
   }
 

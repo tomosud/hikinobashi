@@ -1,5 +1,8 @@
-// The photograph loaded at first: an alpine lake at first light, ray marched
-// here in linear light. Being scene-referred, it needs no tone restoration.
+// The photograph loaded at first: an alpine lake at first light, ray marched in
+// linear light. Being scene-referred, it needs no tone restoration. This takes
+// some seconds, so photos/lake.webp holds the result: 255 even steps of
+// brightness, 1/32 stop each, from 'dark' to 'light', packed without loss.
+const dark = .0138, light = 3.46
 const code = /* wgsl */`
 @group(0) @binding(0) var dest: texture_storage_2d<rgba32float,write>;
 @group(0) @binding(1) var<uniform> tile: vec4u;
@@ -106,7 +109,7 @@ fn land(o: vec3f, d: vec3f, t: f32) -> vec3f {
   }
   textureStore(dest,q,vec4f(total*.25*.82,1));
 }`
-export async function sample(device) {
+async function march(device) {
   const width = 3072, height = 2048, rows = 128
   const texture = device.createTexture({ label: 'Lake at first light', size: [width, height], format: 'rgba32float', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING })
   const pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module: device.createShaderModule({ code }), entryPoint: 'main' } })
@@ -123,3 +126,25 @@ export async function sample(device) {
   tile.destroy()
   return { texture, width, height, linear: true }
 }
+const unpackCode = `
+@group(0) @binding(0) var source: texture_2d<f32>;
+@group(0) @binding(1) var dest: texture_storage_2d<rgba32float,write>;
+@compute @workgroup_size(8,8) fn main(@builtin(global_invocation_id) id: vec3u) {
+  if (any(id.xy >= textureDimensions(dest))) { return; }
+  textureStore(dest,id.xy,vec4f(${dark}*exp2(textureLoad(source,id.xy,0).rgb*${Math.log2(light / dark)}),1));
+}`
+async function unpack({ device, compute }) {
+  const answer = await fetch(new URL('./photos/lake.webp', import.meta.url), { cache: 'no-cache' })
+  if (!answer.ok) throw new Error('No sample photo: ' + answer.status)
+  const image = await createImageBitmap(await answer.blob(), { colorSpaceConversion: 'none', premultiplyAlpha: 'none' })
+  const { width, height } = image, size = [width, height], use = GPUTextureUsage
+  const packed = device.createTexture({ size, format: 'rgba8unorm', usage: use.TEXTURE_BINDING | use.COPY_DST | use.RENDER_ATTACHMENT })
+  const texture = device.createTexture({ label: 'Lake at first light', size, format: 'rgba32float', usage: use.TEXTURE_BINDING | use.STORAGE_BINDING })
+  device.queue.copyExternalImageToTexture({ source: image }, { texture: packed }, size); image.close()
+  const encoder = device.createCommandEncoder()
+  compute(encoder, 'Unpack', unpackCode, [packed, texture], width, height)
+  device.queue.submit([encoder.finish()])
+  packed.destroy()
+  return { texture, width, height, linear: true }
+}
+export const sample = kit => unpack(kit).catch(error => { console.warn(error); return march(kit.device) })

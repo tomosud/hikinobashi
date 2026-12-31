@@ -24,6 +24,52 @@ async function query(store,method,...args){
     req.onerror=()=>reject(req.error)
   })
 }
+// The way a print hangs is kept beside the file, which stays as it was made.
+// Only a file which leaves is turned.
+export async function oriented(blob,turn){
+  if(!turn)return blob
+  if(new DataView(await blob.slice(24,25).arrayBuffer()).getUint8(0)===16){
+    const worker=new Worker(import.meta.resolve('./png.js'),{type:'module'})
+    try{return await new Promise((resolve,reject)=>{
+      worker.onmessage=({data})=>data.blob?resolve(data.blob):reject(Error(data.error))
+      worker.onerror=e=>reject(Error(e.message||'The file could not be turned'))
+      worker.postMessage({blob,turn})
+    })}finally{worker.terminate()}
+  }
+  return new Promise(async resolve=>(await drawn(blob,turn)).toBlob(resolve,'image/png'))
+}
+// The picture on a canvas, turned clockwise by quarters. most: its long side.
+async function drawn(blob,turn=0,most=Infinity){
+  const image=await createImageBitmap(blob), {width,height}=image, k=Math.min(1,most/Math.max(width,height))
+  const w=Math.max(1,Math.round(width*k)), h=Math.max(1,Math.round(height*k)), canvas=element('canvas')
+  canvas.width=turn%2?h:w;canvas.height=turn%2?w:h
+  const ctx=canvas.getContext('2d')
+  ctx.imageSmoothingQuality='high'
+  ctx.translate(canvas.width/2,canvas.height/2);ctx.rotate(turn*Math.PI/2)
+  ctx.drawImage(image,-w/2,-h/2,w,h);image.close()
+  return canvas
+}
+async function thumbOf(blob,turn){
+  const canvas=await drawn(blob,turn,360), thumb=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.9))
+  if(!thumb)throw Error('Thumbnail encoding failed')
+  return thumb
+}
+// Hang a print another way round. One after the other, so the last one counts.
+let turning=Promise.resolve()
+export function turnPrint(id,turn){
+  const row=rows.find(m=>m.id===id)
+  if(row)row.turn=turn
+  return turning=turning.then(async()=>{
+    const row=rows.find(m=>m.id===id)
+    if(!row||row.turn!==turn)return
+    const thumb=await thumbOf(await query('files','get',id),turn), {url:old,...meta}=row, database=await db
+    await new Promise((resolve,reject)=>{
+      const tx=database.transaction('prints','readwrite')
+      tx.objectStore('prints').put({...meta,turn,thumb});tx.oncomplete=resolve;tx.onabort=()=>reject(tx.error)
+    })
+    URL.revokeObjectURL(old);Object.assign(row,{thumb,url:url(thumb,previewURLs)});render()
+  }).catch(error=>console.error(error))
+}
 // With a blob, store one new print. Without, remove a list of them.
 async function write(meta,blob){
   const database=await db
@@ -112,7 +158,12 @@ function render(){
     label.append(check,document.createTextNode(description(m)))
     const info=element('div',m.color&&m.film?m.film+' / '+m.paper:m.name,'printName')
     info.title=m.name
-    const controls=element('div',null,'row'),save=button('PNG',async()=>download(await query('files','get',m.id),'Hikinobashi-'+m.created))
+    const controls=element('div',null,'row'),save=button('PNG',async()=>{
+      save.disabled=true
+      try{download(await oriented(await query('files','get',m.id),m.turn),'Hikinobashi-'+m.created)}
+      catch(error){console.error(error);alert('This print could not be written.')}
+      finally{save.disabled=false}
+    })
     save.title='Download this print. New prints are 16-bit PNG'
     controls.append(save,
       button('Delete',()=>remove([m])))
@@ -130,21 +181,12 @@ async function read(){
 const ready=read().catch(()=>{$('saved').textContent='Storage unavailable'})
 export async function archive(blob,meta){
   await ready
-  const image=await createImageBitmap(blob)
-  const size=360/Math.max(image.width,image.height)
-  const canvas=document.createElement('canvas')
-  canvas.width=Math.max(1,Math.round(image.width*size))
-  canvas.height=Math.max(1,Math.round(image.height*size))
-  const ctx=canvas.getContext('2d')
-  ctx.imageSmoothingQuality='high'
-  ctx.drawImage(image,0,0,canvas.width,canvas.height)
-  image.close()
-  const thumb=await new Promise(resolve=>canvas.toBlob(resolve,'image/jpeg',.9))
-  if(!thumb)throw Error('Thumbnail encoding failed')
+  const thumb=await thumbOf(blob,meta.turn)
   const m={...meta,thumb,id:crypto.randomUUID(),created:Date.now()}
   await write(m,blob)
   rows.unshift({...m,url:url(thumb,previewURLs)})
   render()
+  return m
 }
 
 // ---- Many prints at once ---------------------------------------------------
@@ -162,7 +204,7 @@ async function save(list){
     const files=old.map((m,i)=>({
       name:'Hikinobashi '+stamp(m.created)+' '+String(i+1).padStart(digits,'0')+'.png',
       date:new Date(m.created),
-      read:async()=>await query('files','get',m.id)??Promise.reject(Error('A print has no stored file')),
+      read:async()=>oriented(await query('files','get',m.id)??await Promise.reject(Error('A print has no stored file')),m.turn),
     }))
     const step=i=>{$('downloadPrints').textContent='Packing '+(i+1)+' of '+files.length}
     let part=0
@@ -242,6 +284,10 @@ function animate(now){
     const near=(key==='x'||key==='y'?1e-4/Math.exp(goal.zoom):1e-4)
     if(Math.abs(view[key]-goal[key])>near||Math.abs(speed[key])>near*20)still=false
   }
+  for(const p of panes){
+    const end=p.goal
+    if(p.angle!==end){[p.angle,p.rate]=settle(p.angle,p.rate,end,9,dt);if(Math.abs(p.angle-end)<1e-4&&Math.abs(p.rate)<1e-3)p.angle=end;else still=false}
+  }
   if(still)Object.assign(view,goal)
   for(const p of panes){p.draw(point(view));scaleBar(p.scale,view.zoom>1.2?p.micron(point(view)):0)}
   moving=still?0:requestAnimationFrame(animate)
@@ -271,10 +317,13 @@ function show(full=false){
     const scale=element('span',null,'scale');scale.hidden=true
     window.append(canvas,scale)
     const caption=element('figcaption',description(m)+(m.color?(m.film?' · '+m.film+' / '+m.paper:'')+(m.pack?' · M '+m.pack[1].toFixed(0)+' Y '+m.pack[2].toFixed(0):''):' · Grade '+m.grade)+' · f/'+m.aperture)
-    caption.title=m.name+' · '+m.width+' × '+m.height
+    caption.title=m.name+' · '+(m.turn%2?m.height+' × '+m.width:m.width+' × '+m.height)
     frame.append(window,caption)
     compare.append(frame)
-    const pane=Object.assign(maker.pane(canvas,m),{scale})
+    const pane=maker.pane(canvas,m)
+    pane.scale=scale;pane.rate=0;pane.angle=pane.goal=(m.turn??0)*Math.PI/2
+    const way=button('Turn',()=>{pane.goal+=Math.PI/2;goal.x=goal.y=0;turnPrint(id,((m.turn??0)+1)%4);redraw()})
+    way.title='Turn this print by a quarter, clockwise. Its file is saved the same way round';frame.append(way)
     panes.push(pane)
     query('files','get',id).then(async blob=>{
       if(version!==revision||!blob)return
@@ -292,7 +341,7 @@ viewer.onclose=empty
 const paneAt=e=>panes.find(p=>p.canvas.parentNode===e.target.closest('.window'))
 const place=(e,r)=>[e.clientX-r.left,e.clientY-r.top]
 const within=(v,edge)=>Math.max(-edge,Math.min(edge,v))
-function look(x,y,aspect){goal.x=within(x,.5);goal.y=within(y,.5/aspect)}
+function look(x,y,[w,h]){goal.x=within(x,w/2);goal.y=within(y,h/2)}
 compare.onwheel=e=>{
   const pane=paneAt(e)
   if(!pane)return
@@ -301,7 +350,7 @@ compare.onwheel=e=>{
   const zoom=Math.max(0,Math.min(most,goal.zoom-n*(goal.zoom>2?1.4:1))), k=1-Math.exp(goal.zoom-zoom)
   // The spot under the pointer stays there.
   const [x,y]=pane.spot(point(goal),...place(e,r))
-  look(goal.x+(x-goal.x)*k,goal.y+(y-goal.y)*k,pane.aspect)
+  look(goal.x+(x-goal.x)*k,goal.y+(y-goal.y)*k,pane.room())
   goal.zoom=zoom
   if(!zoom)goal.x=goal.y=0
   redraw()
@@ -323,7 +372,7 @@ compare.onpointermove=e=>{
     goal.turn=turn*k;goal.lean=lean*k
   }else{
     const a=drag.pane.spot(point(goal),drag.px-r.left,drag.py-r.top), b=drag.pane.spot(point(goal),...place(e,r))
-    look(goal.x+a[0]-b[0],goal.y+a[1]-b[1],drag.pane.aspect)
+    look(goal.x+a[0]-b[0],goal.y+a[1]-b[1],drag.pane.room())
   }
   drag.px=e.clientX;drag.py=e.clientY
   redraw()

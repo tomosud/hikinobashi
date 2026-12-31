@@ -51,6 +51,14 @@ const bones = [
   [.004, .12, .03, .9, .042, .06],
 ]
 const hole = .03, ramp = .24 // radius of the hole, and length of the gradient, at scale 1
+const start = .05 // how softly the gradient sets in, as a share of its length
+// Light which a gradient lets through, u: 0 at its clear end to 1 at its dark
+// one. Its lightness for the eye (L*) falls evenly. Evenly falling light would
+// look clear up to the middle and then turn dark at once, on the card and even
+// more so in a print.
+const low = (16 / 116) ** 3
+const bend = u => u <= -start ? 0 : u >= start ? u : (u + start) ** 2 / (4 * start)
+export const wedge = u => (((100 * (1 - bend(u) + bend(u - 1)) + 16) / 116) ** 3 - low) / (1 - low)
 // How much larger a tool is than at scale 1. The size of a burning card is that
 // of its hole. The card itself only keeps a border around it.
 export const extent = (kind, scale) => kind === 2 ? Math.max(1, (hole * scale + .07) / .17) : scale
@@ -100,6 +108,7 @@ struct Pose {
   edges: vec4f,
   goalCorners: vec4f, goalEdges: vec4f,
   goalLens: vec4f, // the optics also move; pivot.w is their gain at the end
+  film: vec4f,    // proportions of the negative, width by height
 }
 struct Frame { pose: Pose, tools: array<Tool,${toolSlots}> }
 fn box2(p: vec2f, h: vec2f, r: f32) -> f32 { let q = abs(p)-h+r; return length(max(q,vec2f(0)))+min(0.0,max(q.x,q.y))-r; }
@@ -124,11 +133,15 @@ fn cut(kind: i32, p: vec2f, scale: f32, more: f32) -> f32 {
   if (kind == 8) { return box2(p,vec2f(.15,.17)*scale+more,.004); }
   return blade(kind,p/scale)*scale;
 }
-// Light lost in a gradient which is dark on the far side: an even S from none
-// to all. The blur of the lens, and the way it moves, lengthen it as much as
-// they would spread any edge.
+// Light lost in a gradient which is dark on the far side. As wedge() above,
+// with the blur of the lens and of the way it moves. For a cube, as it is
+// between its ends, the blur adds exactly this much. The ends get softer.
+fn bent(u: f32, a: f32) -> f32 { return select(select((u+a)*(u+a)/(4.0*a),u,u >= a),0.0,u <= -a); }
 fn gradient(y: f32, scale: f32, radius: f32, way: f32) -> f32 {
-  let w = ${n(ramp)}*scale; return 1.0-smoothstep(-.5,.5,y/sqrt(w*w+5.0*radius*radius+1.667*way*way));
+  let w = ${n(ramp)}*scale; let spread = (.25*radius*radius+way*way/12.0)/(w*w); let a = sqrt(${n(start * start)}+3.0*spread);
+  let u = .5-y/w; let inside = saturate((u+a)/(2.0*a))-saturate((u-1.0+a)/(2.0*a));
+  let v = (100.0*(1.0-bent(u,a)+bent(u-1.0,a))+16.0)/116.0;
+  return 1.0-saturate((v*v*v+3.0*v*spread*${n((100 / 116) ** 2)}*inside-${low.toFixed(6)})/${(1 - low).toFixed(6)});
 }
 fn blade(kind: i32, p: vec2f) -> f32 {
   switch (kind) {
@@ -207,7 +220,7 @@ fn throughPlant(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenSiz
 // And for a lens which moves, or opens, from 'lamp' to 'then'.
 fn visibleBetween(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenSize: f32, grain: f32, skip: i32, beam: bool) -> f32 {
   var light = 1.0;
-  for (var i=0; i<${toolSlots}; i++) {
+  for (var i=0; i<toolCount(); i++) {
     if (i == skip) { continue; }
     let t = toolAt(i); let kind = i32(t.b.w);
     if (kind == 0 || (beam && t.d.z == 0.0)) { continue; }
@@ -241,7 +254,7 @@ fn visibleBetween(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenS
       let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x);
       let r1 = vec2f(t.d.x*q1.x+t.d.y*q1.y,t.d.x*q1.y-t.d.y*q1.x);
       var share = sweep(cut(kind,r0,t.a.w,more.x),cut(kind,r1,t.c.w,more.y),radius);
-      if (kind == 8) { let g = gradient(.5*(r0.y+r1.y),.5*(t.a.w+t.c.w),radius,r1.y-r0.y); share *= mix(g,1.0-g,negative); }
+      if (kind == 8) { let y = .5*(r0.y+r1.y); let s = .5*(t.a.w+t.c.w); share *= mix(gradient(y,s,radius,r1.y-r0.y),gradient(-y,s,radius,r1.y-r0.y),negative); }
       if (kind == 3) { let k = .05*t.a.w/radius; share = min(share,k*k); }
       // Light only where the shape was. The burning card leaves its disc.
       var other = share;
@@ -272,10 +285,10 @@ fn onBoard(uv: vec2f, aspect: f32, f: ptr<function,Pose>) -> vec4f {
 }
 struct Ray { uv: vec2f, radius: f32, gain: f32 }
 // Image point, circle of confusion (image widths) and falloff at a point.
-fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Pose>) -> Ray {
+fn image(p: vec3f, normal: vec3f, f: ptr<function,Pose>) -> Ray {
   let l = (*f).lens; let drop = l.x-p.z;
   let onEasel = p.xy*l.x/drop;
-  let uv = onEasel*vec2f(1.0,aspect)/l.y+.5;
+  let uv = onEasel*vec2f(1.0,(*f).film.x)/l.y+.5;
   // Light from one point of the negative leaves the whole opening of the lens,
   // and meets again where the picture is sharp. l.z is one over that distance.
   // Diffraction widens every point: 0.42 × 550 nm × the working f-number, here
@@ -342,7 +355,7 @@ export function enlarger(frameMM, zoom, focus, fnumber) {
     gain: (8 / fnumber) ** 2 * (nominal / height) ** 2,
   }
 }
-export const poseFloats = 40
+export const poseFloats = 44
 export const frameFloats = poseFloats + toolSlots * toolFloats
 
 // Does a tool's oriented outline box overlap a centred w × h half-size rectangle?

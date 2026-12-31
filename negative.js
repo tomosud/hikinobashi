@@ -91,10 +91,7 @@ fn at(p: vec2i) -> vec3f { return textureLoad(source,clamp(p,vec2i(0),vec2i(text
   textureStore(dest,p,vec4f(min(x,vec3f(60000)),1));`)
 
 // ---- Resampling -------------------------------------------------------------
-// k[0].xy is the share of the sheet which the photograph fills. A second
-// photograph on the same film (k[0].z) adds its light to what is there, and
-// leaves the film around it dark.
-const resampleCode = io(['source: texture_2d<f32>', out, 'before: texture_2d<f32>']) + `
+const resampleCode = io(['source: texture_2d<f32>', out], false) + `
 fn at(p: vec2i) -> vec3f { return max(vec3f(0),textureLoad(source,clamp(p,vec2i(0),vec2i(textureDimensions(source))-1),0).rgb); }
 // Interpolate near-perceptual values: ringing stays invisible in shadows.
 fn pack(v: vec3f) -> vec3f { return pow(v,vec3f(1.0/2.4)); }
@@ -104,14 +101,8 @@ fn lanczos(x: f32, a: f32) -> f32 {
 }
 ` + main(`
   let source_size = vec2f(textureDimensions(source));
-  let scale = source_size/(vec2f(size)*k[0].xy);
-  let pos = ((uv-.5)/k[0].xy+.5)*source_size-.5;
-  var held = vec3f(0); var open = 1.0;
-  if (k[0].z > .5) {
-    held = textureLoad(before,p,0).rgb;
-    let edge = (.5*k[0].xy-abs(uv-.5))*vec2f(size); open = saturate(min(edge.x,edge.y)+.5);
-    if (open <= 0.0) { textureStore(dest,p,vec4f(held,1)); return; }
-  }
+  let scale = source_size/vec2f(size);
+  let pos = uv*source_size-.5;
   if (max(scale.x,scale.y) > 1.02) {
     // Reduce scene light, not encoded values.
     let reach = vec2i(ceil(scale*2.0)); let origin = vec2i(floor(pos));
@@ -121,7 +112,7 @@ fn lanczos(x: f32, a: f32) -> f32 {
       let w = lanczos(d.x,2.0)*lanczos(d.y,2.0);
       total += at(q)*w; weight += w;
     }}
-    textureStore(dest,p,vec4f(min(held+open*max(total/weight,vec3f(0)),vec3f(60000)),1)); return;
+    textureStore(dest,p,vec4f(min(max(total/weight,vec3f(0)),vec3f(60000)),1)); return;
   }
   let origin = vec2i(floor(pos)); let f = fract(pos);
   var total = vec3f(0); var weight = 0.0; var low = vec3f(1e6); var high = vec3f(-1e6);
@@ -133,11 +124,11 @@ fn lanczos(x: f32, a: f32) -> f32 {
   }}
   let v = total/weight;
   let slack = (high-low)*.12;
-  textureStore(dest,p,vec4f(min(held+open*pow(max(vec3f(0),clamp(v,low-slack,high+slack)),vec3f(2.4)),vec3f(60000)),1));`)
+  textureStore(dest,p,vec4f(min(pow(max(vec3f(0),clamp(v,low-slack,high+slack)),vec3f(2.4)),vec3f(60000)),1));`)
 
 // ---- Emulsion ---------------------------------------------------------------
-const exposeCode = io(['scene: texture_2d<f32>', out, 'chroma: texture_2d_array<f32>', 'smp: sampler']) + main(`
-  let rgb = max(textureLoad(scene,p,0).rgb,vec3f(0))*k[0].x;
+const exposeCode = io(['scene: texture_2d<f32>', out, 'chroma: texture_2d_array<f32>', 'smp: sampler'], false) + main(`
+  let rgb = max(textureLoad(scene,p,0).rgb,vec3f(0));
   let top = max(rgb.r,max(rgb.g,rgb.b));
   if (top < 1e-7) { textureStore(dest,p,vec4f(0)); return; }
   let v = rgb/top;
@@ -219,7 +210,7 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
   // Negative carrier. Its opening is baked into the image plane, so focus,
   // aperture and paper tilt soften the edge exactly as they do the picture.
   let shape = vec2f(1.0,k[0].x);
-  let q = abs(uv-.5)*shape-shape*.5*k[3].xy;
+  let q = abs(uv-.5)*shape-shape*.5;
   let along = select(uv.x*1.0+select(3.0,5.0,uv.y>.5),uv.y*shape.y+select(0.0,9.0,uv.x>.5),q.x>q.y);
   let rough = k[0].z;
   let ragged = wave(along*9.0)*.55+wave(along*47.0)*.28+wave(along*260.0)*.17;
@@ -250,13 +241,18 @@ fn wave(t: f32) -> f32 { let i=floor(t); let f=fract(t); return mix(hash(i),hash
          : 'textureStore(dest,p,min(vec4f(60000),vec4f(total*k[1].x,mono*k[1].y*open.x)*(1.0+rim)));'}`))
   .replace('id: vec3u) {', 'at: vec3u) {\n  let id = at+vec3u(0,u32(k[1].z),0);')
 // Mean silver density of an 18.4% grey card in the emulsion above.
+const code = { eye: projectCode(true), paper: projectCode(false) }
 const greySilver = 2.35 / (1 + Math.exp(1.12 * .62))
 
+// All of it, to be compiled ahead.
+export const steps = [['Resample', resampleCode], ['Expose film', exposeCode], ['Scatter and halation', scatterCode], ['Release inhibitors', inhibitCode], ['Develop film', developCode],
+  ['Project for the eye', code.eye], ['Project onto paper', code.paper]]
+
 export function createNegative(kit) {
-  const { device, compute, texture, buffer, uniform, level, buildMips, blur, linear } = kit
+  const { device, compute, texture, buffer, uniform, level, buildMips, blur, take, give, linear } = kit
   const enlarger = createEnlarger(kit)
   let cleaned // the last photograph after cleaning, to spare the work when only its tones change
-  let stocks, curves, chroma, density, geometry, shots = 0, micron = 1
+  let stocks, curves, chroma, density, geometry, micron = 1
   let coarse = grains.own // how much larger the grain is than the film's own
   let serial = 7 // another piece of film has other grain
   const kept = {}
@@ -277,13 +273,10 @@ export function createNegative(kit) {
     device.queue.writeTexture({ texture: chroma }, halfFloats(next.film.chroma), { bytesPerRow: chromaSize * 8, rowsPerImage: chromaSize }, [chromaSize, chromaSize, 3])
   }
 
-  // Restored, scene-linear photograph at the working size. With `add` its light
-  // joins the photographs already on this frame, so any number of them costs
-  // no more memory, printing time or development than one.
+  // Restored, scene-linear photograph at the working size.
   // clean: { strength, detail, key, ...pace } removes noise or adds detail first.
-  async function load(source, width, height, tone = 1, add = false, clean = null) {
+  async function load(source, width, height, tone = 1, clean = null) {
     const trash = []
-    if (add) ({ width, height } = geometry)
     let sizeIn = [source.width, source.height]
     let input = source.texture ?? device.createTexture({ label: 'Photograph', size: sizeIn, format: source.linear ? 'rgba32float' : 'rgba8unorm',
       usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT })
@@ -315,37 +308,57 @@ export function createNegative(kit) {
       buildMips(encoder, tints); buildMips(encoder, marks)
       compute(encoder, 'Restore tones', restoreCode, [input, linearSource, tints, marks, linear, strength], ...sizeIn)
     }
-    // A photograph of other proportions than the sheet keeps its own. The
-    // carrier covers the rest.
-    const window = add ? geometry.fit : [1, 1]
-    const shape = sizeIn[0] / sizeIn[1] / (width * window[0] / height / window[1])
-    const fit = (Math.abs(shape - 1) < .004 ? [1, 1] : shape > 1 ? [1, 1 / shape] : [shape, 1]).map((v, i) => v * window[i])
-    const frame = uniform([...fit, Number(add), ...Array(13).fill(0)])
-    const before = add ? kept.scene : texture(1, 1)
-    trash.push(frame, before)
-    if (!add) release('scene')
+    release('scene')
     kept.scene = texture(width, height, { label: 'Scene light', usage: GPUTextureUsage.COPY_SRC })
-    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene, before, frame], width, height)
+    compute(encoder, 'Resample', resampleCode, [linearSource, kept.scene], width, height)
     await finish(encoder, trash)
-    if (!add) { geometry = { width, height, fit }; serial = 7 + (serial - 6) % 1000 }
-    shots = add ? shots + 1 : 1
+    geometry = { width, height }; serial = 7 + (serial - 6) % 1000
+  }
+
+  // The scene light on this film, to be put back later as it is. pause: waits
+  // until there is time for the next piece. Nothing, if the film changes meanwhile.
+  async function keep(pause) {
+    const { width, height } = geometry, now = kept.scene, row = Math.ceil(width / 32) * 256, rows = 256
+    const film = { width, height, row, serial }, pieces = []
+    const back = device.createBuffer({ size: row * rows, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ })
+    try {
+      for (let y = 0; y < height; y += rows) {
+        await pause()
+        if (kept.scene !== now) return null
+        const n = Math.min(rows, height - y), encoder = device.createCommandEncoder()
+        encoder.copyTextureToBuffer({ texture: now, origin: [0, y] }, { buffer: back, bytesPerRow: row }, [width, n])
+        device.queue.submit([encoder.finish()])
+        await back.mapAsync(GPUMapMode.READ)
+        pieces.push(new Blob([back.getMappedRange(0, row * n)]))
+        back.unmap()
+      }
+    } finally { back.destroy() }
+    return { ...film, data: new Blob(pieces) }
+  }
+  async function put(film) {
+    const data = await film.data.arrayBuffer(), { width, height, row } = film
+    release('scene')
+    kept.scene = texture(width, height, { label: 'Scene light', usage: GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST })
+    device.queue.writeTexture({ texture: kept.scene }, data, { bytesPerRow: row }, [width, height])
+    geometry = { width, height }; serial = film.serial
   }
 
   // Expose and develop the film. Repeats only when the stock or format changes.
-  // `share` is the part of its full exposure that each photograph gives.
-  async function develop(format, share = 1) {
+  async function develop(format) {
     const { width, height } = geometry
     micron = formats[format].width * 1000 / Math.max(width, height)
     const trash = [], film = stocks.film
-    const make = () => { const t = texture(width, height); trash.push(t); return t }
+    const make = () => take(trash, width, height)
     let encoder = device.createCommandEncoder()
-    const raw = make(), exposed = make(), inhibitor = make(), amount = uniform([share, ...Array(15).fill(0)])
-    trash.push(amount)
-    compute(encoder, 'Expose film', exposeCode, [kept.scene, raw, chroma, linear, amount], width, height)
+    const raw = make(), exposed = make()
+    compute(encoder, 'Expose film', exposeCode, [kept.scene, raw, chroma, linear], width, height)
     const wide = um => blur(encoder, raw, Math.max(.35, um / micron), trash)
     const scatter = uniform([.76, .65, .67, .7, ...film.halation, .02, Math.min(.33, .5 * (2.1 / micron) ** 2), ...Array(7).fill(0)])
     trash.push(scatter)
-    compute(encoder, 'Scatter and halation', scatterCode, [raw, exposed, wide(9.8), wide(23), wide(65), wide(92), wide(113), linear, scatter], width, height)
+    const glows = [9.8, 23, 65, 92, 113].map(wide)
+    compute(encoder, 'Scatter and halation', scatterCode, [raw, exposed, ...glows, linear, scatter], width, height)
+    give(trash, raw, ...glows)
+    const inhibitor = make()
     const grain = coarse.strength / micron
     const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain * coarse.strength / micron, cloudSigma * coarse.size / micron, serial, ...film.top, 0, 0, 0, 0, 0])
     trash.push(settings)
@@ -374,7 +387,7 @@ export function createNegative(kit) {
     return buffer(data)
   }
   const settings = (filed, gain, silver, row) => uniform([geometry.height / geometry.width, .0045, filed ? .0062 : .0011, filed ? .0125 : 0,
-    gain, silver, row, 0, ...stocks.film.clear, 0, ...geometry.fit, 0, 0])
+    gain, silver, row, 0, ...stocks.film.clear, 0, 0, 0, 0, 0])
   // The textures keep their identity for as long as the sheet keeps its size.
   function ready() {
     const { width, height } = geometry
@@ -390,7 +403,7 @@ export function createNegative(kit) {
     ready()
     shown = draft ? 'draft' : 'glow'
     const encoder = device.createCommandEncoder(), dest = kept[shown], bands = bandsOf(easelWeights, pack), k = settings(filed, 1, 1, 0)
-    compute(encoder, 'Project for the eye', projectCode(true), [density, level(dest, 0), bands, linear, k], dest.width, dest.height)
+    compute(encoder, 'Project for the eye', code.eye, [density, level(dest, 0), bands, linear, k], dest.width, dest.height)
     buildMips(encoder, dest)
     device.queue.submit([encoder.finish()])
     device.queue.onSubmittedWorkDone().then(() => { bands.destroy(); k.destroy() })
@@ -400,7 +413,7 @@ export function createNegative(kit) {
     const { width } = geometry, { pack, filed = false, level: lampLevel = 1 } = job
     job.bands ??= bandsOf(stocks.paper.sensitivity.map(s => s.map((v, i) => v * lamp[i])), pack)
     const k = settings(filed, stocks.gain * lampLevel, 10 ** greySilver, row), done = [k]
-    compute(encoder, 'Project onto paper', projectCode(false), [density, level(kept.light, 0), job.bands, linear, k], width, rows)
+    compute(encoder, 'Project onto paper', code.paper, [density, level(kept.light, 0), job.bands, linear, k], width, rows)
     if (last) { buildMips(encoder, kept.light); done.push(job.bands) }
     return done
   }
@@ -413,9 +426,9 @@ export function createNegative(kit) {
       noise: [...film.curves.subarray(i * 12 + 8, i * 12 + 11), silverGrain * Math.sqrt(greySilver)].map(v => v * coarse.strength) }
   }
   const coarsen = (key = 'own') => { coarse = grains[key] }
-  return { setStocks, coarsen, load, develop, project, show, ready, look,
-    get shots() { return shots }, get draft() { return shown === 'draft' },
+  return { setStocks, coarsen, load, keep, put, develop, project, show, ready, look,
+    get width() { return geometry.width }, get height() { return geometry.height }, get draft() { return shown === 'draft' },
     get light() { return kept.light }, get glow() { return kept[shown] }, get scene() { return kept.scene },
-    get fit() { return geometry?.fit ?? [1, 1] },
+    get aspect() { return geometry ? geometry.width / geometry.height : 1.5 }, // width by height
     get density() { return kept.density }, get stocks() { return stocks }, formats }
 }

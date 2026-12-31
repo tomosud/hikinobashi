@@ -52,6 +52,9 @@ export function deform(u, v, aspect, bend) {
   return [x, y, z, cosine]
 }
 
+// The highest point of the sheet. A curl is highest at its own corner or edge.
+export const peak = (bend, aspect) => isFlat(bend) ? 0 : Math.max(...anchors.map(([u, v]) => deform(u, v, aspect, bend)[2]))
+
 // Paper has to rest somewhere. Pulling one side far over draws the opposite
 // curls down again, so a flat part always remains between them.
 export function makeRoom(lift, held, aspect) {
@@ -94,6 +97,18 @@ fn curled(uv: vec2f, aspect: f32, corners: vec4f, edges: vec4f) -> vec4f {
   }
   let z = sqrt(square);
   return vec4f(uv-moved*select(0.0,z/max(sum,1e-20),sum > 0.0)/dimensions,z,cosine);
+}
+// Whether any of these curls reaches this place. A tighter one reaches further.
+fn liftedBy(uv: vec2f, aspect: f32, corners: vec4f, edges: vec4f) -> bool {
+  let dimensions = vec2f(1.0,1.0/aspect);
+  for (var i=0; i<8; i++) {
+    let k = i&3; let curl = select(corners[k],edges[k],i > 3); if (curl <= 0.0) { continue; }
+    let side = f32(k&1); var anchor = vec2f(side,f32(k>>1u)); if (i > 3) { anchor = select(vec2f(.5,side),vec2f(side,.5),k < 2); }
+    let axis = 2.0*anchor-1.0; let size = length(axis); let toward = axis/size;
+    let width = (.26+.74*curl)*select(${edgeFraction}*dot(abs(toward),dimensions),${cornerFraction}*min(1.0,dimensions.y)/size,size > 1.0);
+    if (width-dot((anchor-uv)*dimensions,toward) > -.001) { return true; }
+  }
+  return false;
 }
 fn deform(uv: vec2f, aspect: f32, corners: vec4f, edges: vec4f, pivot: vec2f, tilt: f32) -> vec4f {
   var s = vec4f(uv,0.0,1.0);
