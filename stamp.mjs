@@ -16,7 +16,7 @@ export async function stamp() {
     found.set(name, '')
     const text = await read(name)
     found.set(name, hash(text))
-    for (const [, next] of text.matchAll(/from '\.\/([\w-]+\.js)'/g)) await walk(next)
+    for (const [, next] of text.matchAll(/(?:from |resolve\()'\.\/([\w-]+\.js)'/g)) await walk(next)
   }
   await walk('app.js')
   const page = await read('index.html'), app = found.get('app.js'), style = hash(await read('style.css'))

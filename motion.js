@@ -50,7 +50,7 @@ export class Motion {
     this.aspect = aspect
     this.tools = this.shapes.map((s, i) => {
       const p = this.home(i)
-      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, spread: 0, vp: 0, goal: { ...p, scale: 1 }, height: 0, hover: handling[i].hover, seed: i * 1.9 }
+      return { ...p, z: 0, scale: 1, vx: 0, vy: 0, vz: 0, va: 0, vs: 0, spread: 0, vp: 0, neg: 0, vn: 0, soft: 0, vo: 0, goal: { ...p, scale: 1, neg: 0, soft: 0 }, height: 0, hover: handling[i].hover, seed: i * 1.9 }
     })
     this.clearPaper()
     this.held = null
@@ -134,6 +134,10 @@ export class Motion {
     // Grown out over the sheet, it is held above it like any other tool.
     if (!t.height && this.covers(i, g)) t.height = t.hover
   }
+  // Shape and surroundings change places. In use the card grows all around.
+  invert(i, on) { this.tools[i].goal.neg = Number(on); this.still = false }
+  soften(i, soft) { this.tools[i].goal.soft = limit(soft, 0, 1); this.still = false }
+  putBack(i) { const t = this.tools[i]; t.height = 0; t.hover = handling[i].hover; Object.assign(t.goal, this.home(i), { scale: 1, neg: 0, soft: 0 }); this.still = false }
   rotate(i, a) { this.tools[i].goal.angle += a; this.still = false }
   nudgeTool(i, dx, dy) { const g = this.tools[i].goal; g.x += dx; g.y += dy; this.still = false }
   nudgePaper(dx, dy, a = 0) {
@@ -174,9 +178,13 @@ export class Motion {
       }
       [t.angle, t.va] = settle(t.angle, t.va, g.angle, held ? 15 : 20);
       [t.scale, t.vs] = settle(t.scale, t.vs, g.scale, 18)
-      if (this.shapes[i].endless) {
+      ;[t.neg, t.vn] = settle(t.neg, t.vn, g.neg, 24);
+      [t.soft, t.vo] = settle(t.soft, t.vo, g.soft, 24)
+      if (Math.abs(t.neg - g.neg) < 1e-3 && Math.abs(t.vn) < .01) { t.neg = g.neg; t.vn = 0 }
+      near(t.neg - g.neg, t.vn); near(t.soft - g.soft, t.vo)
+      if (this.shapes[i].endless || t.neg || t.spread) {
         // Over the sheet it covers everything around it. On the table it is a card.
-        const all = t.height > 0 || this.covers(i) ? 1 : 0;
+        const all = (this.shapes[i].endless || t.neg) && (t.height > 0 || this.covers(i)) ? 1 : 0;
         [t.spread, t.vp] = settle(t.spread, t.vp, all, 16)
         if (!all && t.spread < 1e-4) t.spread = t.vp = 0
         near(t.spread - all, t.vp)
@@ -224,6 +232,6 @@ export class Motion {
     if (this.cache) return this.cache
     const p = this.paper, { stop, ...optics } = this.optics
     return this.cache = { ...optics, aperture: 4 * 2 ** (stop / 2), x: p.x, y: p.y, angle: p.angle, bend: [...p.bend],
-      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle, spread: t.spread })) }
+      tools: this.tools.map(t => ({ x: t.x, y: t.y, z: t.z + .002, scale: t.scale, angle: t.angle, spread: t.spread, neg: limit(t.neg, 0, 1), soft: limit(t.soft, 0, 1) })) }
   }
 }

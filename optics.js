@@ -4,7 +4,7 @@ import { geometryWGSL } from './geometry.js'
 import { boundsOf as plantBounds, firstKind, plantDistance, plants, plantWGSL } from './plants.js'
 
 export const paperMM = 250
-export const toolSlots = 12, toolFloats = 20
+export const toolSlots = 12, toolFloats = 24
 // Outline (in paper widths at scale 1), thickness in mm, and resting place.
 // endless: in use, the sheet goes on outside the part you see, however far, so
 // that no light passes around it. front: rests before the paper, whatever its shape.
@@ -26,6 +26,10 @@ export const shapes = outlines.map(s => {
   return { ...s, reach: Math.max(Math.hypot(a, b), Math.hypot(c, d), Math.hypot(a, d), Math.hypot(c, b)) }
 })
 
+// How soft an edge can be made, as the reach of its blur at scale 1. Softer than
+// this, the smallest part of the tool would no longer stop the light.
+const softest = { 1: .1, 2: .03, 3: .05, 4: .045, 5: .06, 6: .021, 7: 0, 8: .1 }
+export const feather = (kind, soft, scale) => (softest[kind] ?? .03) * soft * scale
 const length2 = (x, y) => Math.hypot(x, y)
 const box = (x, y, w, h, r) => {
   const a = Math.abs(x) - w + r, b = Math.abs(y) - h + r
@@ -65,18 +69,31 @@ export function outline(kind, x, y, scale = 1) {
   return kind >= firstKind ? plantDistance(kind, x, y) : 1e3
 }
 
+// The negative of a tool is a card with its shape cut out: the middle and half
+// size of that card at scale 1, without its margin. No wire holds it.
+const margin = .045
+const frames = Object.fromEntries(shapes.map(({ kind, bounds: [a, b, c, d] }) => [kind, kind === 3 ? [0, 0, .05, .05] : kind === 4 ? [0, 0, .0855, .047] : [(a + c) / 2, (b + d) / 2, (c - a) / 2, (d - b) / 2]]))
+// Distance to a tool as you see it, in paper widths. The burning card turns into
+// a disc, and the gradient changes its ends.
+export function face(kind, x, y, scale, negative) {
+  if (!negative || kind === 8) return outline(kind, x / scale, y / scale, scale) * scale
+  if (kind === 2) return length2(x, y) - hole * scale
+  const [a, b, w, h] = frames[kind].map(v => v * scale)
+  return box(x - a, y - b, w + margin, h + margin, .004)
+}
+
 const n = v => { const s = String(v); return /[.e]/.test(s) ? s : s + '.0' }
 // Whoever includes this supplies toolAt(i), reading from its own buffer.
 // And plantEdge, plantSoft and plantSmp, see plants.js.
 export const opticsWGSL = geometryWGSL + plantWGSL + /* wgsl */`
 const PI = 3.14159265;
-struct Tool { a: vec4f, b: vec4f, c: vec4f, d: vec4f, e: vec4f }  // start xyz+scale, cos sin thickness kind, end… , in the beam, reach, how endless at start and end
+struct Tool { a: vec4f, b: vec4f, c: vec4f, d: vec4f, e: vec4f, f: vec4f }  // start xyz+scale, cos sin thickness kind, end… , in the beam, reach, how endless at start and end | how much a negative, start and end, softness, start and end
 // The tools stay in the storage buffer. Copying them into a local for each
 // pixel, to index them there, cost more than all the shading together.
 struct Pose {
   pose: vec4f,    // paper x, y, angle, tilt
   corners: vec4f, // curl at each corner
-  lens: vec4f,    // height, image width, height of the focal plane, aperture radius
+  lens: vec4f,    // height, image width, 1/distance to the sharp picture, aperture radius
   light: vec4f,   // gain, seconds, beam strength on screen, colour
   goal: vec4f,    // paper at the end of the step
   pivot: vec4f,   // edge or corner lifted by the tilt; z: whether the sheet is bent
@@ -126,6 +143,18 @@ fn blade(kind: i32, p: vec2f) -> f32 {
 }
 fn boundsOf(kind: i32) -> vec4f { return array<vec4f,${shapes.length + 1}>(vec4f(0),${shapes.map(s => `vec4f(${s.bounds.map(n)})`).join(',')})[kind]; }
 
+// The card around the shape of a negative, and the whole of what you see of it.
+fn border(kind: i32, p: vec2f, scale: f32, more: f32) -> f32 {
+  let b = frameOf(kind)*scale; return box2(p-b.xy,b.zw+${margin}+more,.004);
+}
+fn frameOf(kind: i32) -> vec4f { return array<vec4f,${shapes.length + 1}>(vec4f(0),${shapes.map(s => `vec4f(${frames[s.kind].map(v => n(Number(v.toFixed(5))))})`).join(',')})[kind]; }
+fn faceOf(kind: i32, p: vec2f, scale: f32, negative: bool) -> f32 {
+  if (!negative || kind == 8) { return cut(kind,p,scale,0.0); }
+  if (kind == 2) { return length(p)-${n(hole)}*scale; }
+  var d = 0.0;
+  if (kind >= ${firstKind}) { let q = plantAt(kind,p/scale).xyz; d = min(q.x,min(q.y,q.z))*scale; } else { d = cut(kind,p,scale,0.0); }
+  return max(border(kind,p,scale,0.0),-d);
+}
 // Share of a round aperture hidden by a straight edge, u = -distance/radius,
 // and its integral. The latter averages an edge sweeping across the lens.
 fn hidden(u: f32) -> f32 { let c = clamp(u,-1.0,1.0); return .5+(asin(c)+c*sqrt(max(0.0,1.0-c*c)))/PI; }
@@ -149,10 +178,11 @@ fn visibleAlong(p: vec3f, e: vec3f, lamp: vec3f, size: f32, grain: f32, f: ptr<f
 // Light past the twigs and leaves of a plant. Each of its three layers hides its
 // own share of the lens. A step longer than the blur is taken in pieces.
 fn throughPlant(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenSize: f32, grain: f32, t: Tool) -> f32 {
-  let kind = i32(t.b.w); let up = plantLayers(kind); var light = 1.0;
+  // Cut out of a card, all of it lies at one height.
+  let kind = i32(t.b.w); let up = plantLayers(kind)*(1.0-.5*(t.f.x+t.f.y)); var light = 1.0; let soft = .5*(t.f.z+t.f.w);
   if (grain > .001) {
     let h = (t.a.z+up.y*t.a.w-p.z)/(lamp.z-p.z); if (h < 1e-5) { return 1.0; }
-    let q = p.xy+(lamp.xy-p.xy)*h-t.a.xy; let radius = max(grain,size*h); let reach = t.d.w*t.a.w+radius;
+    let q = p.xy+(lamp.xy-p.xy)*h-t.a.xy; let radius = max(grain,length(vec2f(size*h,soft))); let reach = t.d.w*t.a.w+radius;
     if (dot(q,q) > reach*reach) { return 1.0; }
     return plantGlance(kind,vec2f(t.b.x*q.x+t.b.y*q.y,t.b.x*q.y-t.b.y*q.x)/t.a.w,radius/t.a.w);
   }
@@ -160,7 +190,7 @@ fn throughPlant(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenSiz
     let h0 = (t.a.z+up[layer]*t.a.w-p.z)/(lamp.z-p.z); let h1 = (t.c.z+up[layer]*t.c.w-e.z)/(then.z-e.z);
     if (h0 < 1e-5 && h1 < 1e-5) { continue; }
     let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(then.xy-e.xy)*h1-t.c.xy;
-    let radius = max(grain,.5*(size*max(h0,0.0)+thenSize*max(h1,0.0)));
+    let radius = max(grain,length(vec2f(.5*(size*max(h0,0.0)+thenSize*max(h1,0.0)),soft)));
     let reach = t.d.w*max(t.a.w,t.c.w)+radius+distance(q0,q1);
     if (min(dot(q0,q0),dot(q1,q1)) > reach*reach) { continue; }
     let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x)/t.a.w;
@@ -181,11 +211,21 @@ fn visibleBetween(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenS
     if (i == skip) { continue; }
     let t = toolAt(i); let kind = i32(t.b.w);
     if (kind == 0 || (beam && t.d.z == 0.0)) { continue; }
-    var blocked = 0.0;
+    var blocked = 0.0; let negative = .5*(t.f.x+t.f.y); let soft = .5*(t.f.z+t.f.w);
     let size0 = extent(kind,t.a.w); let size1 = extent(kind,t.c.w);
     let more = select(vec2f(0),t.e.xy*9.0,beam);
     if (kind >= ${firstKind}) {
-      light *= throughPlant(p,e,lamp,size,then,thenSize,grain,t); continue;
+      var open = throughPlant(p,e,lamp,size,then,thenSize,grain,t);
+      if (negative > 0.0) {
+        let h0 = (t.a.z-p.z)/(lamp.z-p.z); let h1 = (t.c.z-e.z)/(then.z-e.z);
+        if (h0 >= 1e-5 || h1 >= 1e-5) {
+          let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(then.xy-e.xy)*h1-t.c.xy;
+          let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x); let r1 = vec2f(t.d.x*q1.x+t.d.y*q1.y,t.d.x*q1.y-t.d.y*q1.x);
+          let card = sweep(border(kind,r0,t.a.w,more.x),border(kind,r1,t.c.w,more.y),max(grain,.5*(size*max(h0,0.0)+thenSize*max(h1,0.0))));
+          open = mix(open,1.0-card*open,negative);
+        }
+      }
+      light *= open; continue;
     }
     // Printing light meets both faces. For the room light, on screen only, one
     // layer through the middle is enough.
@@ -194,19 +234,28 @@ fn visibleBetween(p: vec3f, e: vec3f, lamp: vec3f, size: f32, then: vec3f, thenS
       let h0 = (t.a.z+rise-p.z)/(lamp.z-p.z); let h1 = (t.c.z+rise-e.z)/(then.z-e.z);
       if (h0 < 1e-5 && h1 < 1e-5) { continue; }
       let q0 = p.xy+(lamp.xy-p.xy)*h0-t.a.xy; let q1 = e.xy+(then.xy-e.xy)*h1-t.c.xy;
-      let radius = max(grain,.5*(size*max(h0,0.0)+thenSize*max(h1,0.0)));
-      let reach = t.d.w*max(size0,size1)+radius+distance(q0,q1);
+      // A soft edge adds its own blur to that of the lens.
+      let clear = max(grain,.5*(size*max(h0,0.0)+thenSize*max(h1,0.0))); let radius = length(vec2f(clear,soft));
+      let reach = t.d.w*max(size0,size1)+radius+distance(q0,q1)+select(0.0,.07,negative > 0.0);
       if (more.x+more.y == 0.0 && min(dot(q0,q0),dot(q1,q1)) > reach*reach) { continue; }
       let r0 = vec2f(t.b.x*q0.x+t.b.y*q0.y,t.b.x*q0.y-t.b.y*q0.x);
       let r1 = vec2f(t.d.x*q1.x+t.d.y*q1.y,t.d.x*q1.y-t.d.y*q1.x);
       var share = sweep(cut(kind,r0,t.a.w,more.x),cut(kind,r1,t.c.w,more.y),radius);
-      if (kind == 8) { share *= gradient(.5*(r0.y+r1.y),.5*(t.a.w+t.c.w),radius,r1.y-r0.y); }
+      if (kind == 8) { let g = gradient(.5*(r0.y+r1.y),.5*(t.a.w+t.c.w),radius,r1.y-r0.y); share *= mix(g,1.0-g,negative); }
       if (kind == 3) { let k = .05*t.a.w/radius; share = min(share,k*k); }
+      // Light only where the shape was. The burning card leaves its disc.
+      var other = share;
+      if (negative > 0.0 && kind == 2) {
+        let k = ${n(hole)}*.5*(t.a.w+t.c.w)/radius; other = min(k*k,sweep(length(r0)-${n(hole)}*t.a.w,length(r1)-${n(hole)}*t.c.w,radius));
+      } else if (negative > 0.0 && kind != 8) {
+        other = (1.0-share)*sweep(border(kind,r0,t.a.w,more.x),border(kind,r1,t.c.w,more.y),clear);
+      }
       if (kind == 3 || kind == 4) {
         // A rod thinner than the penumbra hides only its own width.
         let e0 = wire(kind,r0/t.a.w)*t.a.w; let e1 = wire(kind,r1/t.c.w)*t.c.w; let w = .0036*t.a.w;
-        share = max(share,sweep(e0,e1,radius)-sweep(e0+w,e1+w,radius));
+        share = max(share,sweep(e0,e1,clear)-sweep(e0+w,e1+w,clear));
       }
+      share = mix(share,other,negative);
       blocked = max(blocked,share);
     }
     light *= 1.0-blocked;
@@ -225,13 +274,13 @@ struct Ray { uv: vec2f, radius: f32, gain: f32 }
 // Image point, circle of confusion (image widths) and falloff at a point.
 fn image(p: vec3f, normal: vec3f, aspect: f32, f: ptr<function,Pose>) -> Ray {
   let l = (*f).lens; let drop = l.x-p.z;
-  let onFocus = p.xy*(l.x-l.z)/drop;
   let onEasel = p.xy*l.x/drop;
   let uv = onEasel*vec2f(1.0,aspect)/l.y+.5;
-  // A cone from the aperture converges at the focal plane.
+  // Light from one point of the negative leaves the whole opening of the lens,
+  // and meets again where the picture is sharp. l.z is one over that distance.
   // Diffraction widens every point: 0.42 × 550 nm × the working f-number, here
   // as a disc of the same deviation.
-  let cone = l.w*abs(p.z-l.z)/max(.05,l.x-l.z)*l.x/drop/l.y;
+  let cone = l.w*abs(1.0-drop*l.z)*l.x/drop/l.y;
   let wave = .42*2.2e-6*l.x/max(1e-5,l.w)/l.y;
   let radius = sqrt(cone*cone+wave*wave);
   let toward = vec3f(-p.xy,drop); let d2 = dot(toward,toward); let cosine = toward.z/sqrt(d2);
@@ -273,16 +322,24 @@ fn throughLens(negative: texture_2d<f32>, smp: sampler, uv: vec2f, radius: f32, 
 `
 // Enlarger head geometry in paper widths for a frame, magnification and stop.
 const nominal = 450 // lens to baseboard in mm when the image spans the paper
+// How far the focus knob carries the lens away from the negative, as a share of
+// the focal length. Slow around the sharp picture, a third at either end.
+export const lensTravel = focus => .02 * focus + .33 * focus ** 3
+// A thin lens. The head is set for the magnification you asked for, and the
+// knob moves the lens alone. So the picture forms higher or lower, by the square
+// of the magnification, and on the easel it also grows or shrinks a little.
+// power: one over the distance behind the lens at which the picture is sharp.
+// It passes zero, where the light leaves the lens parallel, and goes on below.
 export function enlarger(frameMM, zoom, focus, fnumber) {
   const focal = nominal * frameMM / (frameMM + paperMM)
   const magnification = zoom * paperMM / frameMM
-  const height = focal * (1 + magnification)
-  const reference = (1 + paperMM / frameMM) / (1 + magnification)
+  const shift = focal * lensTravel(focus), object = focal * (1 + 1 / magnification) + shift, height = focal * (1 + magnification) - shift
   return {
-    focal, magnification, height: height / paperMM,
-    focalPlane: focus * 60 / paperMM,
+    focal, magnification, shift, height: height / paperMM,
+    width: frameMM * height / object / paperMM,
+    power: (1 / focal - 1 / object) * paperMM,
     aperture: focal / fnumber / 2 / paperMM,
-    gain: (8 / fnumber) ** 2 * reference ** 2,
+    gain: (8 / fnumber) ** 2 * (nominal / height) ** 2,
   }
 }
 export const poseFloats = 40
@@ -290,8 +347,8 @@ export const frameFloats = poseFloats + toolSlots * toolFloats
 
 // Does a tool's oriented outline box overlap a centred w × h half-size rectangle?
 export function overlaps(tool, shape, w, h) {
-  const c = Math.cos(tool.angle), s = Math.sin(tool.angle), [x0, y0, x1, y1] = shape.bounds, size = extent(shape.kind, tool.scale)
-  const corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]].map(([x, y]) =>
+  const c = Math.cos(tool.angle), s = Math.sin(tool.angle), [x0, y0, x1, y1] = shape.bounds, size = extent(shape.kind, tool.scale), out = tool.neg ? margin / size : 0
+  const corners = [[x0 - out, y0 - out], [x1 + out, y0 - out], [x1 + out, y1 + out], [x0 - out, y1 + out]].map(([x, y]) =>
     [tool.x + (c * x - s * y) * size, tool.y + (s * x + c * y) * size])
   const rect = [[-w, -h], [w, -h], [w, h], [-w, h]]
   return [[1, 0], [0, 1], [c, s], [-s, c]].every(([ax, ay]) => {
@@ -302,7 +359,7 @@ export function overlaps(tool, shape, w, h) {
 // Can this tool touch the light between the lens and the picture?
 export function inBeam(tool, shape, lens, zoom, aspect) {
   if (tool.z >= lens.height - .05) return false
-  if (shape.endless && tool.spread > 0) return true
+  if ((shape.endless || tool.neg > 0) && tool.spread > 0) return true
   const k = 1 - tool.z / lens.height, pad = lens.aperture * tool.z / lens.height + .01
   return overlaps(tool, shape, zoom / 2 * k + pad, zoom / 2 / aspect * k + pad)
 }

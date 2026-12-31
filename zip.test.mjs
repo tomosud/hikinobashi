@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { crc32, zip } from './zip.js'
+import { crc32 } from './png.js'
+import { zip } from './zip.js'
 
 const file = (name, text) => ({ name, date: new Date(2026, 11, 31, 23, 58, 4), read: async () => new Blob([text]) })
 test('the checksum matches the published check value', () => {

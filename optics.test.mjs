@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { enlarger, extent, inBeam, outline, shapes } from './optics.js'
+import { enlarger, extent, face, feather, inBeam, outline, shapes } from './optics.js'
 import { boundsOf, firstKind, part, plantDistance, plants, span } from './plants.js'
 
 test('the hole of a burning card grows as fast as its scale, with a border around it', () => {
@@ -41,4 +41,25 @@ test('a tool is in the light only where the cone reaches it', () => {
   assert.equal(at(.55, lens.height * .8), false)
   assert.equal(at(.55, lens.height * .8, 4), true)
   assert.equal(at(0, lens.height - .11), true)
+})
+test('the focus knob moves a thin lens', () => {
+  const sharp = enlarger(36, .93, 0, 8), at = f => { const e = enlarger(36, .93, f, 4); return { ...e, blur: e.aperture * (1 - e.height * e.power) * 250 } }
+  assert.ok(Math.abs(sharp.width - .93) < 1e-12 && Math.abs(sharp.height * sharp.power - 1) < 1e-12)
+  // Rays traced through the lens: from a point of the negative, by its rim.
+  for (const f of [-1, -.4, .1, .6, 1]) {
+    const e = at(f), u = e.focal * (1 + 1 / e.magnification) + e.shift, x = 5, rim = e.aperture * 250, h = e.height * 250
+    const slope = (rim - x) / u - rim / e.focal, middle = -x / u * h
+    assert.ok(Math.abs(rim + slope * h - middle - e.blur) < 1e-9 && Math.abs(middle + x * e.width * 250 / 36) < 1e-9, String(f))
+  }
+  assert.ok(Math.abs(at(.05).blur) < .1 && at(-1).blur > 9 && at(1).blur < -6)
+  assert.ok(at(1).width < .93 && at(-1).width > .93)
+})
+test('a negative is the card around the shape, and blocks all light around it', () => {
+  const lens = enlarger(84, .93, 0, 8), disc = shapes[2]
+  assert.ok(face(3, 0, 0, 1, false) < 0 && face(3, .08, 0, 1, false) > 0 && face(3, .08, 0, 1, true) < 0 && face(3, .2, 0, 1, true) > 0)
+  assert.ok(face(2, 0, 0, 1, false) > 0 && face(2, 0, 0, 1, true) < 0 && face(2, .1, 0, 1, true) > 0)
+  const far = { x: 3, y: 0, z: .1, scale: 1, angle: 0 }
+  assert.equal(inBeam({ ...far, neg: 1, spread: 1 }, disc, lens, .93, 1.5), true)
+  assert.equal(inBeam({ ...far, neg: 0, spread: 0 }, disc, lens, .93, 1.5), false)
+  for (const s of shapes) assert.ok(feather(s.kind, 1, 2) === 2 * feather(s.kind, 1, 1) && feather(s.kind, 0, 1) === 0)
 })

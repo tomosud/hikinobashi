@@ -112,8 +112,9 @@ function render(){
     label.append(check,document.createTextNode(description(m)))
     const info=element('div',m.color&&m.film?m.film+' / '+m.paper:m.name,'printName')
     info.title=m.name
-    const controls=element('div',null,'row')
-    controls.append(button('PNG',async()=>download(await query('files','get',m.id),'Hikinobashi-'+m.created)),
+    const controls=element('div',null,'row'),save=button('PNG',async()=>download(await query('files','get',m.id),'Hikinobashi-'+m.created))
+    save.title='Download this print. New prints are 16-bit PNG'
+    controls.append(save,
       button('Delete',()=>remove([m])))
     card.append(image,label,info,element('small',new Date(m.created).toLocaleString()),controls)
     grid.append(card)

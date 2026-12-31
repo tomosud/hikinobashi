@@ -5,9 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#0b0b0b">
 <title>Hikinobashi</title>
-<meta name="version" content="08f93570e5">
-<link rel="stylesheet" href="./style.css?v=c7ba817593">
-<script type="importmap">{"imports":{"./bath.js":"./bath.js?v=500355148e","./controls.js":"./controls.js?v=4423abc9be","./engine.js":"./engine.js?v=112370ca8d","./enlarge.js":"./enlarge.js?v=a2310fd308","./film.js":"./film.js?v=31fcbe4c87","./geometry.js":"./geometry.js?v=2245678b46","./gpu.js":"./gpu.js?v=f6b8bc9c66","./grain.js":"./grain.js?v=2c679bc621","./motion.js":"./motion.js?v=fcd0c90067","./negative.js":"./negative.js?v=591c6b65ae","./optics.js":"./optics.js?v=16e4a810d3","./plants.js":"./plants.js?v=4b508b2b14","./prints.js":"./prints.js?v=c3d50321e1","./radiance.js":"./radiance.js?v=caf825e0f2","./sample.js":"./sample.js?v=d9af1259b0","./scale.js":"./scale.js?v=4c765f3456","./scene.js":"./scene.js?v=b125a4633f","./spectra.js":"./spectra.js?v=f070338a05","./stocks.js":"./stocks.js?v=3bceda2d7b","./surface.js":"./surface.js?v=606cc4e79f","./timeline.js":"./timeline.js?v=1527389607","./tone.js":"./tone.js?v=064e2f18e2","./viewer.js":"./viewer.js?v=7e2a663d1b","./zip.js":"./zip.js?v=f81cc53dc5"}}</script>
+<meta name="version" content="1b97d5bae5">
+<link rel="stylesheet" href="./style.css?v=46327731f1">
+<script type="importmap">{"imports":{"./bath.js":"./bath.js?v=500355148e","./controls.js":"./controls.js?v=4423abc9be","./engine.js":"./engine.js?v=ebfe1c3f5b","./enlarge.js":"./enlarge.js?v=a2310fd308","./film.js":"./film.js?v=31fcbe4c87","./geometry.js":"./geometry.js?v=2245678b46","./gpu.js":"./gpu.js?v=f6b8bc9c66","./grain.js":"./grain.js?v=a2728c4781","./motion.js":"./motion.js?v=e392c90b37","./negative.js":"./negative.js?v=27b9abb2f6","./optics.js":"./optics.js?v=f650722a79","./plants.js":"./plants.js?v=4b508b2b14","./png.js":"./png.js?v=24df4405b4","./prints.js":"./prints.js?v=eb2af8752e","./radiance.js":"./radiance.js?v=caf825e0f2","./sample.js":"./sample.js?v=d9af1259b0","./scale.js":"./scale.js?v=4c765f3456","./scene.js":"./scene.js?v=8de64b5ce6","./spectra.js":"./spectra.js?v=f070338a05","./stocks.js":"./stocks.js?v=3bceda2d7b","./surface.js":"./surface.js?v=c27f47a1fb","./timeline.js":"./timeline.js?v=2b0ae9bdc7","./tone.js":"./tone.js?v=064e2f18e2","./viewer.js":"./viewer.js?v=7e2a663d1b","./zip.js":"./zip.js?v=5e3c6dd7c5"}}</script>
 <script>
 // The page itself may come from the cache. Ask for the present one, and start
 // again if this one is old and nothing has begun yet. Versions: stamp.mjs
@@ -53,6 +53,16 @@
   <span class="scale" id="scale" hidden></span>
   <span class="tag" id="tagA"><i>1</i>Developer</span><span class="tag" id="tagB"><i>2</i>Stop bath</span>
   <button id="height" class="chip" hidden title="Drag up or down to change height"></button>
+  <button id="more" class="chip" hidden aria-label="Negative, soft edge and more" title="Negative, soft edge and more. Also with the right button">⋯</button>
+  <div id="menu" hidden role="group" aria-labelledby="menuTitle">
+    <b id="menuTitle"></b>
+    <div id="menuMask">
+      <button id="negative" aria-pressed="false" title="Shape and surroundings change places (N)">Negative</button><small id="negativeNote"></small>
+      <label>Soft edge<output id="softSize"></output><input id="soft" type="range" min="0" max="100" value="0"></label>
+    </div>
+    <dl id="menuKeys"></dl>
+    <button id="putBack">Put it back</button>
+  </div>
   <nav id="views" aria-label="View">
     <button data-view="bench">Bench</button><button data-view="work">Work</button><button data-view="top">Top</button><button data-view="grain" title="Through the grain focuser: turn Focus until the grain stands sharp (4)">Grain</button>
     <button id="focusLight" aria-pressed="true" title="Shows the image through a safe filter (L)">Focus light</button>
@@ -104,7 +114,7 @@
 <dialog id="manual"><button class="close" aria-label="Close">×</button>
   <h2>Making a print</h2>
   <dl>
-    <dt>Focus</dt><dd>The negative starts slightly out of focus. Choose Grain to look at the easel as through a grain focuser, and turn the Focus dial until the grain of the film stands sharp. Its outer ring moves ten times finer. The paper gets the grain just as you see it, sharp or soft.</dd>
+    <dt>Focus</dt><dd>The negative starts slightly out of focus. Choose Grain to look at the easel as through a grain focuser, and turn the Focus dial until the grain of the film stands sharp. Its outer ring moves ten times finer. The dial moves the lens itself, slowly around the sharp picture and far at its ends, where the picture melts into soft discs of light and changes its size a little. A smaller lens opening keeps more of it sharp. The paper gets the grain just as you see it, sharp or soft.</dd>
     <dt>Grain</dt><dd>Film's own keeps the published granularity. Coarse, Rough and Extreme make the grain of the negative larger and stronger. A smaller format enlarges it further. Away from the easel the grain is too small to see, so go close with Grain.</dd>
     <dt>Look around</dt><dd>Drag the empty bench to orbit, wheel to zoom, middle-drag to pan. Keys 1, 2 and 3 choose a view.</dd>
     <dt>Negative</dt><dd>New negative puts a photo in the enlarger. Add to negative exposes more photos on the same film, like a multiple exposure in the camera. You can choose many files at once and go on working while they are added. Overlap decides whether the photos share the light or add up.</dd>
@@ -115,10 +125,11 @@
     <dt>Clean up</dt><dd>Removes camera noise and compression marks before the photo meets the film, so that the grain you see is the grain of the film. Light keeps some of the fine texture. Off by default.</dd>
     <dt>Add detail</dt><dd>Super-resolution for photos up to 3000 pixels wide or high. A neural network invents the detail, so do not take it for evidence. Off by default. Both run on this computer.</dd>
     <dt>Shade</dt><dd>Drag a tool into the light, or hold the right button to use your hand. Wheel sets size, Shift + wheel sets height, Alt + wheel rotates. While you drag, the wheel sets height and Ctrl + wheel sets size, so you can open a hole during the exposure. The card with the hole and the gradient block all light around them, however small they look. The gradient passes light at its clear end. Leaves and twigs lie at different heights, so their shadows differ in sharpness; hold them low for clear outlines. A tool can go up to just below the lens. Higher tools cast larger, softer shadows. Raised tools are drawn clear so you can see the picture; the light does not pass.</dd>
+    <dt>Masks</dt><dd>Right-click a tool for its negative and a soft edge, also while the lamp is on. A negative is an endless card with the shape cut out, so light passes only there. The burning card becomes a disc instead, and the gradient changes its ends. A soft edge lets the light fade across it, on top of the blur that height gives. N switches the negative of the tool you touched last.</dd>
     <dt>Paper</dt><dd>Drag the sheet to slide it. Pull an edge or corner inward to curl it, as many of them as you like, or hold Shift to tilt the whole sheet. Double-click to flatten. Hold Alt for tiny movements; arrow keys nudge.</dd>
     <dt>Develop</dt><dd>The image appears under the safelight. Take the sheet by one side, carry it over and lower it into the stop bath. Every part goes on developing until it is under, so a slow or slanted dip leaves a gradient. The wheel raises or lowers your hand. Move to stop bath does it for you, quickly and evenly. At 5× or 20× the developer also works faster while you carry the sheet.</dd>
     <dt>Look closely</dt><dd>Wheel toward a print, also while it develops. First the grain of the film shows, then the dye clouds of the paper, and at last single droplets of dye, or grains of silver in B&amp;W. All have their real size, and the ruler shows real lengths. A microscope could not separate the smallest, which are finer than light. In Prints you can also tilt a sheet to see its surface.</dd>
-    <dt>Prints</dt><dd>Finished prints stay in this browser. Tick some, or none for all, to download them together as a ZIP or to delete them.</dd>
+    <dt>Prints</dt><dd>Finished prints stay in this browser. Tick some, or none for all, to download them together as a ZIP or to delete them. New prints are saved as 16-bit PNG.</dd>
   </dl>
   <p>Film and paper measurements by Andrea Volpato, <a href="https://github.com/andreavolpato/spektrafilm" target="_blank" rel="noopener">spektrafilm</a>, <a href="./profiles/SPEKTRAFILM_LICENSE.txt">CC BY-SA 4.0</a> (<a href="./profiles/CHANGELOG.txt">changes</a>). Radiance III papers were read from the curves in Kodak publications E-1766, E-2410 and E-2411. Vision 2383 and 2393 are films made for projection, shown here as if on a light table. B&amp;W is a generic emulsion, not a measured stock.</p>
   <p>Hikinobashi is free software under the <a href="./LICENSE.txt">GNU GPL, version 3</a>, and comes with no warranty. Its method and enlarger filter data follow spektrafilm. The network that cleans photos is <a href="https://github.com/xinntao/Real-ESRGAN" target="_blank" rel="noopener">Real-ESRGAN</a> by Xintao Wang and others, <a href="./models/LICENSE.txt">BSD 3-Clause</a>. The license does not cover the prints you make. Product names are trademarks of their owners. This project is not affiliated with or endorsed by Kodak, Fujifilm, Durst or Schott.</p>
@@ -134,6 +145,6 @@
   <div class="choices"><button value="cancel">Cancel</button><button value="save">Download first</button><button value="delete" class="danger">Delete</button></div>
 </dialog>
 <dialog id="notice"><button class="close" aria-label="Close">×</button><h2></h2><p></p></dialog>
-<script type="module" src="./app.js?v=a5e19f7845"></script>
+<script type="module" src="./app.js?v=47952ce332"></script>
 </body>
 </html>

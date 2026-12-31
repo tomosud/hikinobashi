@@ -54,17 +54,32 @@ fn slopes(p: vec2f, layer: u32) -> vec2f {
   for (var v=0; v<3; v++) { for (var u=0; u<3; u++) { total += speck(i+vec2i(u,v),layer).xy*x[u]*y[v]; } }
   return total*2.0-1.0;
 }
+// Fibres of the paper, felted in every direction. They lie under a white coat of
+// plastic which fills nearly all of it, so only a trace of them reaches the
+// surface. The picture floats above, in clear gelatin. Height in µm, as slopes.
+fn fibres(mm: vec2f) -> vec2f {
+  let p = mm/.55; let i = vec2i(floor(p)); let f = fract(p); var total = vec2f(0);
+  for (var v=-1; v<=1; v++) { for (var u=-1; u<=1; u++) { for (var k=0u; k<3u; k++) {
+    let r = speck(i+vec2i(u,v),40u+k); let a = r.z*6.2831853; let along = vec2f(cos(a),sin(a));
+    let d = (vec2f(f32(u),f32(v))+r.xy-f)*.55; let s = dot(d,along); let bend = (r.w-.5)*1.6*s*s;
+    let t = dot(d,vec2f(-along.y,along.x))+bend; let wide = .026+.016*r.w; let e = exp(-.5*t*t/(wide*wide))*pow(saturate(1.0-s*s/.36),2.0);
+    total += vec2f(-along.y,along.x)*t/(wide*wide)*e;
+  }}}
+  return total*.001;
+}
 // Relief at a place in mm. z is the part too fine for this pixel, which makes
 // the reflection softer instead.
 fn relief(mm: vec2f, foot: f32) -> vec3f {
   var total = vec2f(0); var lost = 0.0;
-  let sizes = vec4f(9.0,2.3,.62,.15); let tilts = vec4f(.0060,.0065,.0075,.010);
+  let sizes = vec4f(14.0,1.9,.55,.19); let tilts = vec4f(.0024,.0036,.0150,.0170);
   for (var i=0; i<4; i++) {
     let seen = 1.0-smoothstep(.2,.6,foot/sizes[i]);
     if (seen > 0.0) { total += slopes(mm/sizes[i]+f32(i)*17.3,20u+u32(i))*tilts[i]*seen; }
     lost += tilts[i]*tilts[i]*(1.0-seen*seen);
   }
-  return vec3f(total,lost);
+  let near = 1.0-smoothstep(.008,.03,foot); let felt = .15;
+  if (near > 0.0) { total += fibres(mm)*felt*near; }
+  return vec3f(total,lost+4e-5*(1.0-near*near));
 }
 fn panel(r: vec3f, toward: vec3f, size: vec2f, blur: f32) -> f32 {
   let l = normalize(toward); let x = normalize(cross(vec3f(0,0,1),l)); let y = cross(l,x);
@@ -76,21 +91,26 @@ fn panel(r: vec3f, toward: vec3f, size: vec2f, blur: f32) -> f32 {
 // x right, y toward you, z off the paper. A window behind the sheet, a narrow
 // light at the right, and pale walls.
 fn room(r: vec3f, blur: f32) -> vec3f {
-  return vec3f(1.0,.975,.94)*panel(r,vec3f(-.34,-1.15,.9),vec2f(.17,.36),blur+.05)*6.4
-    +vec3f(.90,.95,1.0)*panel(r,vec3f(1.2,-.12,.75),vec2f(.70,.12),blur+.04)*4.2
+  return vec3f(1.0,.975,.94)*panel(r,vec3f(-.34,-1.15,.9),vec2f(.17,.36),blur+.045)*6.4
+    +vec3f(.90,.95,1.0)*panel(r,vec3f(1.2,-.12,.75),vec2f(.70,.12),blur+.036)*4.2
     +vec3f(1.0,.98,.95)*panel(r,vec3f(-1.2,.1,.75),vec2f(.55,.34),blur)*.8
     +vec3f(1.0,.98,.95)*panel(r,vec3f(.1,1.2,.8),vec2f(.7,.30),blur)*.8+.022;
 }
 // facing: how squarely the viewer as a whole looks at the sheet, up to 1.
 fn finish(print: vec3f, view: vec3f, slope: vec2f, mm: vec2f, foot: f32, facing: f32) -> vec3f {
-  let k = smoothstep(.012,.13,1.0-facing); if (k <= 0.0) { return print; }
-  let g = relief(mm,foot); let n = normalize(vec3f(-slope-g.xy,1)); let body = normalize(vec3f(-slope-g.xy*.4,1));
+  // Light from the window rakes over the skin of the paper. This only moves
+  // tones about their mean, so it stays when the sheet is seen straight on.
+  let g = relief(mm,foot); let skin = 1.0+dot(g.xy,vec2f(.35,1.25));
+  let k = smoothstep(.012,.13,1.0-facing); if (k <= 0.0) { return print*skin; }
+  let n = normalize(vec3f(-slope-g.xy,1)); let body = normalize(vec3f(-slope-g.xy*.4,1));
   let c = max(0.0,dot(n,view)); let mirror = .042+.958*pow(1.0-c,5.0);
   // The clear gelatin on top mirrors sharply, the baryta under it glows.
-  let sharp = room(reflect(-view,n),.026+1.1*sqrt(g.z)); let silk = room(reflect(-view,body),.62);
-  let shine = (sharp*.86+silk*.42)*mirror;
-  let light = 1.0+(dot(body,normalize(vec3f(-.2,-.75,1.0)))-.8)*.55;
-  let under = print*mix(1.0,light*.9*(1.0-mirror*.8),k);
+  let sharp = room(reflect(-view,n),.018+.7*sqrt(g.z)); let silk = room(reflect(-view,body),.62);
+  // The finest relief spreads a little of the reflection around it.
+  let haze = room(reflect(-view,body),.24);
+  let shine = (sharp*.62+haze*.32+silk*.38)*mirror;
+  let light = 1.0+(dot(normalize(vec3f(-slope,1)),normalize(vec3f(-.2,-.75,1.0)))-.8)*.9;
+  let under = print*skin*mix(1.0,light*.93*(1.0-mirror*.8),k);
   return 1.0-(1.0-min(under,vec3f(1)))*exp(-shine*k);
 }
 `

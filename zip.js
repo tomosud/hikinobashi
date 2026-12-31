@@ -1,12 +1,8 @@
 // Collect files in ZIP archives without compressing them: a PNG does not get
 // smaller. Contents stay as blobs, so even hundreds of prints need little
 // memory. A plain ZIP ends at 4 GB, therefore large sets become several.
-const table = new Uint32Array(256).map((_, n) => { for (let k = 0; k < 8; k++) n = n & 1 ? 0xedb88320 ^ n >>> 1 : n >>> 1; return n })
-export function crc32(bytes, crc = 0) {
-  crc = ~crc
-  for (let i = 0; i < bytes.length; i++) crc = table[(crc ^ bytes[i]) & 255] ^ crc >>> 8
-  return ~crc >>> 0
-}
+import { crc32 } from './png.js'
+
 const part = 8 << 20
 async function checksum(blob) {
   let crc = 0

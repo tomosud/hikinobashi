@@ -1,7 +1,7 @@
 // Photograph → restored scene light → exposed emulsion → developed negative.
 // All spatial emulsion effects use the physical size of the film frame.
 import { chromaSize, easelWeights, fringe, grains, headTransmission, lamp, lensColour, silverGrain } from './film.js'
-import { cloudSigma } from './grain.js'
+import { cloudMix, cloudSigma } from './grain.js'
 import { count } from './spectra.js'
 import { createEnlarger } from './enlarge.js'
 import { halfFloats, mipCount } from './gpu.js'
@@ -189,13 +189,15 @@ fn noise(q: vec2i, layer: u32) -> vec4f {
   let logH = raw4.rgb-held;
   // Dye clouds: a random number in each layer and pixel, soft over its
   // neighbours. See film.js for how much, and grain.js for what lies between.
-  let b = k[1].z; var g = vec4f(0); var energy = 0.0;
-  let wide = clamp(i32(ceil(3.4*b)),1,9);
+  // They come in two sizes, see grain.js.
+  let b = max(vec2f(.3),k[1].z*vec2f(${cloudMix[0][0]},${cloudMix[1][0]})); var g = vec4f(0); var other = vec4f(0); var energy = vec2f(0);
+  let wide = clamp(i32(ceil(3.4*b.y)),1,9);
   for (var j=-wide; j<=wide; j++) { for (var i=-wide; i<=wide; i++) {
-    let w = exp(-.5*f32(i*i+j*j)/(b*b)); if (w < .004) { continue; }
-    g += w*noise(p+vec2i(i,j),u32(k[1].w)); energy += w;
+    let w = exp(-.5*f32(i*i+j*j)/(b*b)); if (w.y < .003) { continue; }
+    if (w.x > .004) { g += w.x*noise(p+vec2i(i,j),u32(k[1].w)); energy.x += w.x; }
+    other += w.y*noise(p+vec2i(i,j),u32(k[1].w)+4096u); energy.y += w.y;
   }}
-  g /= energy;
+  g = ${cloudMix[0][1]}*g/energy.x+${cloudMix[1][1]}*other/energy.y;
   let dye = curve(logH,1u); let deviation = curve(raw4.rgb,2u)*k[1].x;
   // Few clouds in a pixel are spread like a count: never below none, and with
   // a longer tail above.
@@ -345,7 +347,7 @@ export function createNegative(kit) {
     trash.push(scatter)
     compute(encoder, 'Scatter and halation', scatterCode, [raw, exposed, wide(9.8), wide(23), wide(65), wide(92), wide(113), linear, scatter], width, height)
     const grain = coarse.strength / micron
-    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain * coarse.strength / micron, Math.max(.3, cloudSigma * coarse.size / micron), serial, ...film.top, 0, 0, 0, 0, 0])
+    const settings = uniform([film.range[0], film.range[1], film.size, 0, grain, silverGrain * coarse.strength / micron, cloudSigma * coarse.size / micron, serial, ...film.top, 0, 0, 0, 0, 0])
     trash.push(settings)
     const release = uniform([film.range[0], film.range[1], film.size, 0, 0, 0, 0, 0, ...film.couplers.flatMap(r => [...r, 0])])
     trash.push(release)

@@ -87,3 +87,16 @@ test('a large card stays up while any part of it is over the paper', () => {
   m.grabTool(0, t.x, t.y); m.point(-1.7, 0); run(m, 2); m.release(); run(m, 3)
   assert.ok(t.z < 1e-3, String(t.z))
 })
+test('a mask turns negative and soft by degrees, and goes back as it was', () => {
+  const m = new Motion(shapes)
+  m.tools[2].height = .3; m.invert(2, true); m.soften(2, .5); m.step(); m.step()
+  const early = m.pose().tools[2]
+  assert.ok(early.neg > 0 && early.neg < 1 && early.soft > 0 && early.soft < .5)
+  for (let i = 0; i < 480; i++) m.step()
+  const t = m.pose().tools[2]
+  assert.ok(t.neg === 1 && Math.abs(t.soft - .5) < 1e-3 && t.spread > .99)
+  m.putBack(2)
+  for (let i = 0; i < 600; i++) m.step()
+  const u = m.pose().tools[2]
+  assert.ok(u.neg === 0 && u.soft < 1e-3 && u.spread === 0 && Math.abs(u.x - shapes[2].rest[0]) < 1e-3)
+})

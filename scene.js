@@ -75,7 +75,7 @@ fn projected(p: vec3f, n: vec3f, f: ptr<function,Pose>, skip: i32, taps: i32) ->
   let film = scene.film; let small = distance(p,scene.eye.xyz)*scene.eye.w*film.x/(*f).lens.y;
   if (small < max(film.z*1.6,film.w*2.4) && skip < 0 && all(ray.uv > vec2f(0)) && all(ray.uv < vec2f(1))) {
     let spread = ray.radius*film.x*.5;
-    let n = finer(ray.uv*film.xy,film.z,sqrt(film.w*film.w+spread*spread+.2*small*small),u32(scene.more.w)*4096u+1u);
+    let n = clouds(ray.uv*film.xy,film.z,film.w,spread*spread+.2*small*small,u32(scene.more.w)*4096u+1u);
     g *= exp(-2.302585*vec4f(n,n.x)*scene.noise);
     // A negative is low in contrast, and its grain faint. As you look for it,
     // it is shown with the contrast which the paper will give it. Coarser grain
@@ -282,23 +282,28 @@ struct V { @builtin(position) at: vec4f, @location(0) @interpolate(flat) id: u32
   let k = i/6u; let q = array<vec2f,6>(vec2f(-1,-1),vec2f(1,-1),vec2f(-1,1),vec2f(-1,1),vec2f(1,-1),vec2f(1,1))[i%6u];
   var c = vec3f(q,1); if (k%2u == 1u) { c = vec3f(q.x,-q.y,-1.0); }
   if (k/2u == 1u) { c = c.zxy; } else if (k/2u == 2u) { c = c.yzx; }
-  let box = boundsOf(kind); let q2 = (mix(box.xy,box.zw,c.xy*.5+.5))*extent(kind,tool.a.w)+c.xy*.008; let thick = tool.b.z*select(1.0,max(1.0,tool.a.w),kind >= ${firstKind});
+  let negative = tool.f.x > .5; let b = frameOf(kind);
+  let box = select(boundsOf(kind),vec4f(b.xy-b.zw,b.xy+b.zw)+vec4f(-1,-1,1,1)*.05/tool.a.w,negative && kind != 2 && kind != 8); let q2 = (mix(box.xy,box.zw,c.xy*.5+.5))*extent(kind,tool.a.w)+c.xy*.008; let thick = thickOf(tool);
   let p = tool.a.xyz+vec3f(tool.b.x*q2.x-tool.b.y*q2.y,tool.b.y*q2.x+tool.b.x*q2.y,thick*.5+c.z*(thick*.5+.006));
   return V(clip(p),id,p);
+}
+fn thickOf(tool: Tool) -> f32 {
+  if (i32(tool.b.w) < ${firstKind}) { return tool.b.z; }
+  return select(tool.b.z*max(1.0,tool.a.w),.0088,tool.f.x > .5);
 }
 fn solid(p: vec3f, tool: Tool, thin: f32) -> f32 {
   let kind = i32(tool.b.w); let q = p-tool.a.xyz;
   let own = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x); let local = own/tool.a.w;
-  let th = tool.b.z*.5; let z = abs(q.z-th);
+  let negative = tool.f.x > .5; let th = thickOf(tool)*.5; let z = abs(q.z-th);
   if (kind == 7) {
     let d = handOutline(local)*tool.a.w; let r = th*.98;
     let e = vec2f(max(d+r,0.0),z*.92);
     return max(length(e)-r,d);
   }
   let r = min(.0015,th*.6);
-  let e = vec2f(cut(kind,own,tool.a.w,0.0)+r,z-th+r);
+  let e = vec2f(faceOf(kind,own,tool.a.w,negative)+r,z-th+r);
   var d = min(max(e.x,e.y),0.0)+length(max(e,vec2f(0)))-r;
-  if (kind == 3 || kind == 4) { d = min(d,length(vec2f(max(0.0,(wire(kind,local)+.0018)*tool.a.w),z))-max(.0018*tool.a.w,thin)); }
+  if (!negative && (kind == 3 || kind == 4)) { d = min(d,length(vec2f(max(0.0,(wire(kind,local)+.0018)*tool.a.w),z))-max(.0018*tool.a.w,thin)); }
   return d;
 }
 struct Out { @location(0) colour: vec4f, @builtin(frag_depth) depth: f32 }
@@ -330,7 +335,7 @@ fn plant(id: u32, tool: Tool, ray: vec3f) -> Out {
 }
 @fragment fn fs(v: V, @builtin(front_facing) front: bool) -> Out {
   var f = scene.frame.pose; let tool = scene.frame.tools[v.id];
-  if (i32(tool.b.w) >= ${firstKind}) { return plant(v.id,tool,normalize(v.p-scene.eye.xyz)); }
+  if (i32(tool.b.w) >= ${firstKind} && tool.f.x <= .5) { return plant(v.id,tool,normalize(v.p-scene.eye.xyz)); }
   let ray = normalize(v.p-scene.eye.xyz); let start = distance(v.p,scene.eye.xyz);
   let pixel = scene.eye.w; let kind0 = i32(tool.b.w);
   var t = start; var best = 1e3; var at = t;
@@ -364,7 +369,7 @@ fn plant(id: u32, tool: Tool, ray: vec3f) -> Out {
   // under them stay in sight. In the light they block everything as before.
   let q = p.xy-tool.a.xy;
   let flat = vec2f(tool.b.x*q.x+tool.b.y*q.y,tool.b.x*q.y-tool.b.y*q.x);
-  let inside = -cut(kind,flat,tool.a.w,0.0);
+  let inside = -faceOf(kind,flat,tool.a.w,tool.f.x > .5);
   let raised = smoothstep(.008,.07,tool.a.z);
   let rim = 1.0-smoothstep(0.0,max(.0035,at*pixel*2.2),inside);
   let chosen = i32(v.id) == i32(scene.extra.w);
@@ -372,9 +377,11 @@ fn plant(id: u32, tool: Tool, ray: vec3f) -> Out {
   var cover = alpha*mix(1.0,mix(select(.2,.3,kind == 7),.8,rim),raised);
   if (kind == 8) {
     // The gradient is a sheet of film, dark at one end.
-    let dark = gradient(flat.y,tool.a.w,.0004,0.0);
+    let g = gradient(flat.y,tool.a.w,.0004,0.0); let dark = mix(g,1.0-g,tool.f.x);
     cover = alpha*mix(mix(.12+.86*dark,.05+.40*dark,raised),.8,rim*.8); colour += vec3f(.02)*(1.0-dark);
   }
+  // A soft edge thins out toward its rim.
+  if (tool.f.z > 0.0) { let thin = mix(.25,1.0,smoothstep(0.0,tool.f.z*1.6,inside)); colour *= mix(thin,1.0,rim); cover *= mix(thin,1.0,rim); }
   let c = clip(p);
   return Out(vec4f(colour*cover,cover),c.z/c.w);
 }`

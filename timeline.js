@@ -11,7 +11,7 @@ export function between(a, b, t) {
     if (p === q) return p
     const r = {}
     for (const key of ['x', 'y', 'z', 'scale', 'angle']) r[key] = mix(p[key], q[key], t)
-    r.spread = mix(p.spread ?? 0, q.spread ?? 0, t)
+    for (const key of ['spread', 'neg', 'soft']) r[key] = mix(p[key] ?? 0, q[key] ?? 0, t)
     return r
   })
   return s
@@ -24,13 +24,13 @@ function apart(a, b) {
   for (const key of ['color', 'format']) if (a[key] !== b[key]) return Infinity
   const by = key => Math.abs((b[key] ?? 0) - (a[key] ?? 0))
   let d = Math.hypot(b.x - a.x, b.y - a.y) + Math.abs(b.angle - a.angle) * .7
-    + by('zoom') / a.zoom + by('focus') * .06 / Math.min(a.aperture, b.aperture) + by('aperture') / a.aperture * .1
+    + by('zoom') / a.zoom + by('focus') * (.02 + .99 * Math.max(a.focus ** 2, b.focus ** 2)) * (.5 + .9 * a.zoom / Math.min(a.aperture, b.aperture)) + by('aperture') / a.aperture * .1
     + (by('warm') + by('tint')) * .014
   a.bend.forEach((v, i) => { d += i > 8 ? (v === b.bend[i] ? 0 : Infinity) : Math.abs(v - b.bend[i]) * .9 })
   a.tools.forEach((p, i) => {
     const q = b.tools[i]
     // Shadows of a tool near the lens move several times as far.
-    if (p !== q) d += 4 * (Math.hypot(q.x - p.x, q.y - p.y) + Math.abs(q.z - p.z) + (Math.abs(q.angle - p.angle) * p.scale + Math.abs(q.scale - p.scale) + Math.abs((q.spread ?? 0) - (p.spread ?? 0))))
+    if (p !== q) d += 4 * (Math.hypot(q.x - p.x, q.y - p.y) + Math.abs(q.z - p.z) + (Math.abs(q.angle - p.angle) * p.scale + Math.abs(q.scale - p.scale) + Math.abs((q.spread ?? 0) - (p.spread ?? 0)) + Math.abs((q.neg ?? 0) - (p.neg ?? 0)) + Math.abs((q.soft ?? 0) - (p.soft ?? 0)) * .1))
   })
   return d
 }

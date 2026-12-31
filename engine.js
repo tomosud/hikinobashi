@@ -6,8 +6,8 @@ import { createKit, mipCount, openDevice } from './gpu.js'
 import { createNegative, formats } from './negative.js'
 import { deform, isFlat } from './geometry.js'
 import { bathWGSL } from './bath.js'
-import { cloudArea, cloudSigma, dyeBands, grainOf, printNoise, silverArea, silverSigma, trace } from './grain.js'
-import { enlarger, frameFloats, inBeam, opticsWGSL, poseFloats, shapes, toolFloats, toolSlots } from './optics.js'
+import { cloudArea, cloudSigma, dyeBands, dyeCube, grainOf, printNoise, silverArea, silverSigma, trace } from './grain.js'
+import { enlarger, feather, frameFloats, inBeam, opticsWGSL, poseFloats, shapes, toolFloats, toolSlots } from './optics.js'
 import { drawPlants } from './plants.js'
 
 const capacity = 16
@@ -92,7 +92,7 @@ const movingCode = head + latentBindings + /* wgsl */`
     let gap = max(length(path)/f32(taps)*.8,blur*sqrt(PI/f32(taps))*.8);
     let lod = log2(max(1.0/f.lens.y,gap));
     // Signed, so that a focus pull passes through the sharp picture.
-    let ra = a.radius*sign(p.z-f.lens.z+1e-9); let rb = b.radius*sign(q.z-g.lens.z+1e-9);
+    let ra = a.radius*sign(1.0-(f.lens.x-p.z)*f.lens.z+1e-6); let rb = b.radius*sign(1.0-(g.lens.x-q.z)*g.lens.z+1e-6);
     var light = vec4f(0); var weight = 0.0;
     for (var j=0; j<taps; j++) {
       let t = (f32(j)+.5)/f32(taps); let turn = f32(j)*2.39996+f32(i)*1.94;
@@ -226,16 +226,16 @@ fn cloud(p: vec2f) -> f32 {
   textureStore(dest,id.xy,vec4f(rgb,safe));
 }`
 
-const exportCode = /* wgsl */`
-@group(0) @binding(0) var print: texture_2d<f32>;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i&1u)*4.0-1.0,f32(i>>1u)*4.0-1.0,0,1); }
-@fragment fn fs(@builtin(position) p: vec4f) -> @location(0) vec4f {
-  let v = clamp(textureLoad(print,vec2i(p.xy),0).rgb,vec3f(0),vec3f(1));
-  let e = select(12.92*v,1.055*pow(v,vec3f(1.0/2.4))-.055,v > vec3f(.0031308));
-  // Half a code value of noise keeps skies free of steps in an 8-bit file.
-  let n = fract(52.9829189*fract(dot(p.xy,vec2f(.06711056,.00583715))))-.5;
-  return vec4f(e+n/255.0,1);
-}`
+// The same print once more for the file: from the light in the paper to 16-bit
+// sRGB, with nothing rounded in between.
+const exportCode = developCode
+  .replace('var dest: texture_storage_2d<rgba16float,write>;', `var<storage,read_write> file: array<vec2u>;
+fn put(at: vec2u, light: vec3f) {
+  let v = clamp(light,vec3f(0),vec3f(1));
+  let e = vec3u(select(12.92*v,1.055*pow(v,vec3f(1.0/2.4))-.055,v > vec3f(.0031308))*65535.0+.5);
+  file[(at.y-u32(k[3].y))*u32(k[0].x)+at.x] = vec2u(e.r|(e.g<<16u),e.b);
+}`)
+  .replace('textureDimensions(dest)', 'vec2u(k[0].xy)').replaceAll(/textureStore\(dest,id\.xy,vec4f\((.+?),\w+\)\)/g, 'put(id.xy,$1)')
 
 // On an upright sheet the width is the short side of the frame.
 const enlargerOf = s => enlarger(formats[s.format].width * Math.min(1, s.aspect ?? 1), s.zoom, s.focus, s.aperture)
@@ -248,27 +248,30 @@ export function filmSpot(s, film) {
   const e = enlargerOf(s), c = Math.cos(s.angle), n = Math.sin(s.angle), aspect = s.aspect, cloud = (s.color ? cloudSigma : silverSigma) * (film.grain?.size ?? 1)
   return (u, v) => {
     const [a, b, z] = deform(u, v, aspect, s.bend), x = a - .5, y = (b - .5) / aspect, px = s.x + c * x - n * y, py = s.y + n * x + c * y
-    const drop = e.height - z, k = e.height / drop / s.zoom
-    const cone = e.aperture * Math.abs(z - e.focalPlane) / Math.max(.05, e.height - e.focalPlane) * k, wave = .42 * 2.2e-6 * e.height / e.aperture / s.zoom
+    const drop = e.height - z, k = e.height / drop / e.width
+    const cone = e.aperture * Math.abs(1 - drop * e.power) * k, wave = .42 * 2.2e-6 * e.height / e.aperture / e.width
     return [(px * k + .5) * film.width, (py * k * aspect + .5) * film.height, cloud ** 2 + (cone * cone + wave * wave) * (film.width / 2) ** 2, e.gain * (e.height / drop) ** 2]
   }
 }
 export const lensHeight = s => enlargerOf(s).height
+// How far the lens stands from where it is sharp, in mm.
+export const lensShift = (format, focus) => enlarger(formats[format].width, 1, focus, 8).shift
 
 // Pack a timeline state into the shared Frame layout.
 export function packFrame(s, end = s, seconds = 0) {
   const f = new Float32Array(frameFloats)
   const e = enlargerOf(s), z = end === s ? e : enlargerOf(end)
   const a = s.bend, b = end.bend
-  f.set([s.x, s.y, s.angle, a[8], ...a.slice(0, 4), e.height, s.zoom, e.focalPlane, e.aperture, e.gain, seconds, 0, Number(!!s.color),
+  f.set([s.x, s.y, s.angle, a[8], ...a.slice(0, 4), e.height, e.width, e.power, e.aperture, e.gain, seconds, 0, Number(!!s.color),
     end.x, end.y, end.angle, b[8], b[9], b[10], Number(!isFlat(a) || !isFlat(b)), z.gain, ...a.slice(4, 8), ...b.slice(0, 8),
-    z.height, end.zoom, z.focalPlane, z.aperture])
+    z.height, z.width, z.power, z.aperture])
   s.tools?.forEach((t, i) => {
     if (!t) return
     const u = end.tools?.[i] ?? t, o = poseFloats + i * toolFloats, shape = shapes[i] ?? shapes[0]
-    const lit = inBeam(t, shape, e, s.zoom, s.aspect ?? 1.5) || ((u !== t || z !== e) && inBeam(u, shape, z, end.zoom, s.aspect ?? 1.5))
+    const lit = inBeam(t, shape, e, e.width, s.aspect ?? 1.5) || ((u !== t || z !== e) && inBeam(u, shape, z, z.width, s.aspect ?? 1.5))
     f.set([t.x, t.y, t.z, t.scale, Math.cos(t.angle), Math.sin(t.angle), shape.thick / 250, shape.kind,
-      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach, t.spread ?? 0, u.spread ?? 0], o)
+      u.x, u.y, u.z, u.scale, Math.cos(u.angle), Math.sin(u.angle), Number(lit), shape.reach, t.spread ?? 0, u.spread ?? 0, 0, 0,
+      t.neg ?? 0, u.neg ?? 0, feather(shape.kind, t.soft ?? 0, t.scale), feather(shape.kind, u.soft ?? 0, u.scale)], o)
   })
   return f
 }
@@ -465,8 +468,8 @@ export async function createEngine() {
       + a.bend.reduce((t, v, i) => t + (i < 9 ? Math.abs(b.bend[i] - v) * (i < 8 ? .9 : .3) : 0), 0)) * Math.max(width, height)
     const from = enlargerOf(a), then = enlargerOf(b), lens = Math.min(from.height, then.height)
     // How far the optics carry and blur a point at the corner of the picture.
-    const spot = e => e.aperture * e.focalPlane / (e.height - e.focalPlane)
-    const optics = (Math.abs(b.zoom / a.zoom - 1) * .5 * Math.hypot(1, 1 / a.aspect) + Math.abs(spot(then) - spot(from)) * 24) * Math.max(width, height)
+    const spot = e => e.aperture * (1 - e.height * e.power)
+    const optics = (Math.abs(then.width / from.width - 1) * .5 * Math.hypot(1, 1 / a.aspect) + Math.abs(spot(then) - spot(from)) * 24) * Math.max(width, height)
     const fade = Math.abs(Math.log(then.gain / from.gain))
     let sweep = 0
     a.tools?.forEach((t, i) => {
@@ -505,7 +508,7 @@ export async function createEngine() {
     }
   }
   const same = (a, b) => a.subarray(0, 28).every((v, i) => v === b[i] || i === 13 || i === 14)
-  const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * toolFloats; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] || f[o + 16] !== f[o + 17] })
+  const moves = (f, lit) => lit.some(i => { const o = poseFloats + i * toolFloats; for (let k = 0; k < 4; k++) if (f[o + k] !== f[o + 8 + k]) return true; return f[o + 4] !== f[o + 12] || f[o + 16] !== f[o + 17] || f[o + 20] !== f[o + 21] || f[o + 22] !== f[o + 23] })
 
   // The sheet in its trays: a list of [from, to, development, seconds], where
   // from and to are shapes of bath.js.
@@ -523,13 +526,16 @@ export async function createEngine() {
   }
   // full: the finished print. part: only a piece of it, as [x0, y0, x1, y1] from
   // 0 to 1, for a close look at a sheet still in the developer.
+  let finished // how the whole sheet was developed
   function develop(state, full, part) {
     if (full) { commit(); work() }
     const fine = full || !!part, dest = fine ? print : proof
     const p = negative.stocks.paper
     const from = part ? [Math.floor(part[0] * width / 8) * 8, Math.floor(part[1] * height / 8) * 8] : [0, 0]
     const size = part ? [Math.ceil(part[2] * width) - from[0], Math.ceil(part[3] * height) - from[1]] : [dest.width, dest.height]
-    const u = kit.uniform([width, height, cells, Number(!!state.color), state.grade, Number(p.reversal), seed, p.range[0], p.range[1], p.size, p.gain, fine ? 1 : 3, ...from, 0, 0])
+    const how = [width, height, cells, Number(!!state.color), state.grade, Number(p.reversal), seed, p.range[0], p.range[1], p.size, p.gain, fine ? 1 : 3]
+    if (full) finished = how
+    const u = kit.uniform([...how, ...from, 0, 0])
     const encoder = device.createCommandEncoder()
     kit.compute(encoder, 'Develop print', developCode, [latentRG, latentB, printCurves, printBands, fine ? kit.level(print, 0) : proof, bath, u], ...size)
     if (full) kit.buildMips(encoder, print)
@@ -541,29 +547,44 @@ export async function createEngine() {
   let noise = { key: '' }
   function grain(traces, state) {
     const stocks = negative.stocks, key = [stockKey, state.color, state.grade, stocks.pack.map(v => v.toFixed(1)), negative.look().grain.strength].join('/')
-    if (key !== noise.key) noise = { key, table: printNoise(stocks, state, negative.look().grain.strength), dyes: dyeBands(stocks.paper, state.color) }
-    return grainOf(traces, { micron: negative.look().micron, pitch: 250000 / width, table: noise.table, dyes: noise.dyes, color: state.color, seed: Math.floor(seed * 4096) })
+    if (key !== noise.key) noise = { key, table: printNoise(stocks, state, negative.look().grain.strength), dyes: dyeBands(stocks.paper, state.color), cube: dyeCube(stocks.paper, state.color) }
+    return grainOf(traces, { micron: negative.look().micron, pitch: 250000 / width, table: noise.table, dyes: noise.dyes, cube: noise.cube, cloud: (state.color ? cloudSigma : silverSigma) * negative.look().grain.size, color: state.color, seed: Math.floor(seed * 4096) })
   }
   // Note where on the film the light for each part of the sheet comes from.
   const note = (t, s, seconds) => trace(t, seconds, filmSpot(s, negative.look()))
 
-  let exporter
+  // All work is handed to the GPU at once, before the sheet can change. The
+  // rest follows piece by piece, and a worker packs the file.
   async function exportPNG() {
-    const module = exporter ??= device.createShaderModule({ code: exportCode })
-    const canvas = new OffscreenCanvas(width, height)
-    const context = canvas.getContext('webgpu')
-    context.configure({ device, format: 'rgba8unorm', alphaMode: 'opaque' })
-    const pipeline = device.createRenderPipeline({ layout: 'auto', vertex: { module, entryPoint: 'vs' },
-      fragment: { module, entryPoint: 'fs', targets: [{ format: 'rgba8unorm' }] } })
+    const rows = 256, size = width * rows * 8, use = GPUBufferUsage
+    const out = device.createBuffer({ size, usage: use.STORAGE | use.COPY_SRC }), trash = [out], pieces = []
     const encoder = device.createCommandEncoder()
-    const pass = encoder.beginRenderPass({ colorAttachments: [{ view: context.getCurrentTexture().createView(), loadOp: 'clear', storeOp: 'store' }] })
-    pass.setPipeline(pipeline)
-    pass.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: print.createView() }] }))
-    pass.draw(3); pass.end()
+    for (let y = 0; y < height; y += rows) {
+      const n = Math.min(rows, height - y), u = kit.uniform([...finished, 0, y, 0, 0]), piece = device.createBuffer({ size: width * n * 8, usage: use.MAP_READ | use.COPY_DST })
+      kit.compute(encoder, 'Print for the file', exportCode, [latentRG, latentB, printCurves, printBands, out, bath, u], width, n)
+      encoder.copyBufferToBuffer(out, 0, piece, 0, width * n * 8)
+      trash.push(u, piece); pieces.push(piece)
+    }
     device.queue.submit([encoder.finish()])
-    try { return await canvas.convertToBlob({ type: 'image/png' }) } finally { context.unconfigure() }
+    const worker = new Worker(import.meta.resolve('./png.js'), { type: 'module' })
+    try {
+      const file = new Promise((resolve, reject) => {
+        worker.onmessage = ({ data }) => data.blob ? resolve(data.blob) : reject(Error(data.error))
+        worker.onerror = e => reject(Error(e.message || 'The file could not be packed'))
+      })
+      file.catch(() => {}) // reported below, also when a piece fails first
+      worker.postMessage({ width, height })
+      for (const piece of pieces) {
+        await piece.mapAsync(GPUMapMode.READ)
+        const data = piece.getMappedRange().slice()
+        piece.unmap()
+        worker.postMessage({ rows: data }, [data])
+      }
+      worker.postMessage({})
+      return await file
+    } finally { worker.terminate(); trash.forEach(b => b.destroy()) }
   }
-  const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode], ['Soak', soakCode]])
+  const ready = kit.warm([['Shade', shadeCode], ['Expose paper', settleCode], ['Expose moving paper', movingCode], ['Develop print', developCode], ['Soak', soakCode], ['Print for the file', exportCode]])
   // Another photograph on the film in the enlarger. It shows after the film has
   // been developed again with restock().
   const add = (source, tone, clean) => negative.load(source, 0, 0, tone, true, clean)

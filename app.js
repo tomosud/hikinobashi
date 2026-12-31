@@ -1,13 +1,13 @@
 import { anchors, deform, flatSheet } from './geometry.js'
 import { ask, colorPad, dial } from './controls.js'
-import { createEngine, lensHeight } from './engine.js'
+import { createEngine, lensHeight, lensShift } from './engine.js'
 import { newTrace } from './grain.js'
 import { scaleBar } from './scale.js'
 import { profile } from './film.js'
 import { describe, describeMono, notes } from './stocks.js'
 import { createScene } from './scene.js'
 import { Motion, settle, stepMS } from './motion.js'
-import { outline, shapes } from './optics.js'
+import { face, feather, shapes } from './optics.js'
 import { archive, connect, download } from './prints.js'
 import { Sheet, trays } from './bath.js'
 import { decodeHDR } from './radiance.js'
@@ -153,7 +153,7 @@ function toolAt(x, y) {
     const [px, py] = ground(x, y, t.z)
     const c = Math.cos(t.angle), s = Math.sin(t.angle), qx = px - t.x, qy = py - t.y
     const reach = view.distance / size.height * 6
-    if (outline(shapes[i].kind, (c * qx + s * qy) / t.scale, (c * qy - s * qx) / t.scale, t.scale) * t.scale < reach) return i
+    if (face(shapes[i].kind, c * qx + s * qy, c * qy - s * qx, t.scale, t.goal.neg) < reach) return i
   }
   return null
 }
@@ -190,10 +190,16 @@ function touched() { dirty = true }
 
 canvas.onpointerdown = e => {
   if (drag || !scene) return
-  const [x, y] = local(e)
+  const [x, y] = local(e), was = selected
   e.preventDefault(); document.activeElement?.blur()
+  if (closeMenu() && e.button === 2 && !handling()) return
+  // The right button on a tool opens its menu. Anywhere else it is your hand.
+  if (e.button === 2 && handling()) {
+    const i = toolAt(x, y)
+    if (i !== null) { selected = i; openMenu(x, y, i); refresh(); return }
+  }
   canvas.setPointerCapture(e.pointerId)
-  drag = { id: e.pointerId, x, y, kind: 'orbit' }
+  drag = { id: e.pointerId, x, y, kind: 'orbit', from: [x, y], since: performance.now(), right: e.button === 2 }
   if (e.button === 1) drag.kind = 'pan'
   else if (carrying()) {
     const at = e.button === 0 && onSheet(x, y)
@@ -221,6 +227,7 @@ canvas.onpointerdown = e => {
       } else selected = null
     }
   }
+  if (selected !== was) refresh()
   canvas.style.cursor = drag.kind === 'sheet' || drag.kind === 'tool' || drag.kind === 'paper' || drag.kind === 'edge' ? 'grabbing' : 'move'
   touched()
 }
@@ -296,6 +303,8 @@ function drop() {
   const paper = drag.kind === 'paper' || drag.kind === 'sheet'
   sheet.release()
   if (motion.held) motion.release(drag.kind === 'tool' && !drag.free ? ground(drag.px, drag.py) : undefined)
+  // A short click with the right button asks what can be done here.
+  if (drag.right && handling() && !run && !waiting && performance.now() - drag.since < 260 && Math.hypot(drag.x - drag.from[0], drag.y - drag.from[1]) < 4) openMenu(...drag.from, null)
   drag = null; canvas.style.cursor = ''
   if (paper) refresh()
   frameHeight(); touched()
@@ -326,6 +335,39 @@ canvas.addEventListener('wheel', e => {
   }
   touched()
 }, { passive: false })
+// ---- What a tool can do -------------------------------------------------------
+// Opened with the right button, or with the button next to the height.
+const swaps = { burn: ['Disc', 'Only the hole’s shape stops the light'], gradient: ['Turned round', 'Its dark and its clear end change places'] }
+let menuFor
+const rowsOf = list => list.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join('')
+function openMenu(x, y, i) {
+  const menu = $('menu'), t = i === null ? null : motion.tools[i], shape = shapes[i], masks = t && shape.id !== 'hand'
+  menuFor = i
+  $('menuTitle').textContent = t ? shape.label : 'On the bench'
+  $('menuMask').hidden = !masks
+  if (masks) {
+    const [name, text] = swaps[shape.id] ?? ['Negative', 'Light passes only through its shape']
+    $('negative').textContent = name; $('negativeNote').textContent = text; showMenu()
+  }
+  $('menuKeys').innerHTML = rowsOf(t
+    ? [['Drag', 'Move it'], ['Wheel', 'Size'], ['Shift + wheel', 'Height'], ['Alt + wheel', 'Turn it']]
+    : [['Right button', 'Hold it to shade with your hand'], ['Right-click a tool', 'Its negative and a soft edge'], ['Drag', 'Move a tool or the paper'], ['Pull an edge', 'Curl the paper'], ['Double-click', 'Lay it flat'], ['Wheel', 'Come closer']])
+  $('putBack').hidden = !t
+  menu.hidden = false
+  menu.style.transform = `translate(${limit(x + 12, 6, Math.max(6, size.width - menu.offsetWidth - 6))}px,${limit(y - 14, 6, Math.max(6, size.height - menu.offsetHeight - 6))}px)`
+}
+function showMenu() {
+  const g = motion.tools[menuFor].goal
+  $('negative').setAttribute('aria-pressed', !!g.neg); $('soft').value = g.soft * 100
+  $('softSize').textContent = g.soft ? (2 * 250 * feather(shapes[menuFor].kind, g.soft, g.scale)).toFixed(1) + ' mm' : 'Sharp'
+}
+function closeMenu() { const open = !$('menu').hidden; $('menu').hidden = true; return open }
+$('negative').onclick = () => { motion.invert(menuFor, !motion.tools[menuFor].goal.neg); showMenu(); touched() }
+$('soft').oninput = e => { motion.soften(menuFor, e.target.value / 100); showMenu(); touched() }
+$('putBack').onclick = () => { motion.putBack(menuFor); closeMenu(); selected = null; refresh(); touched() }
+$('menu').oncontextmenu = e => e.preventDefault()
+$('more').onclick = () => { if (closeMenu()) return; const r = $('more').getBoundingClientRect(), o = canvas.getBoundingClientRect(); openMenu(r.right - o.left, r.top - o.top, selected) }
+
 const chip = $('height')
 chip.onpointerdown = e => { chip.setPointerCapture(e.pointerId); chip.held = e.clientY; e.preventDefault() }
 chip.onpointermove = e => {
@@ -337,7 +379,7 @@ chip.onlostpointercapture = () => { chip.held = null }
 
 // ---- Dials ------------------------------------------------------------------
 const mm = v => (v >= 0 ? '+' : '−') + Math.abs(v).toFixed(2) + ' mm'
-const focusDial = dial($('focus'), { label: 'Focus', min: -1, max: 1, value: 0, format: v => mm(v * 60), change: v => { motion.setOptics({ focus: v }); touched() } })
+const focusDial = dial($('focus'), { label: 'Focus', min: -1, max: 1, value: 0, format: v => mm(lensShift($('format').value, v)), change: v => { motion.setOptics({ focus: v }); touched() } })
 dial($('zoom'), { label: 'Enlarge', min: .5, max: 2.5, value: .93, format: v => v.toFixed(2) + '×', change: v => { motion.setOptics({ zoom: v }); touched() } })
 const fstops = [4, 5.6, 8, 11, 16, 22]
 const fstop = v => fstops[v] ?? Number((4 * 2 ** (v / 2)).toFixed(1))
@@ -390,6 +432,7 @@ function refresh() {
   document.body.classList.toggle('lit', !!run)
   $('hint').textContent = busy ? '' : onBench ? waiting ? 'The lamp comes on in a moment. Take hold of a tool or the paper' : run ? 'Exposing. Turn any dial, shade with a tool, or hold the right button for your hand'
     : adding ? `Adding to the negative, ${adding.done} of ${adding.total}`
+    : selected !== null && selected !== 6 ? `Right-click the ${shapes[selected].label.toLowerCase()} for its negative and a soft edge`
     : total ? 'The image is latent. Expose again, change the negative, or develop' : focusLight ? 'Focus light. The paper is safe until you expose' : 'Safelight'
     : stage === 'wet' ? $('hint').textContent : stage === 'fixed' ? 'Red light hides the colors. Turn on the lights' : 'Kept in Prints'
   $('info').textContent = total ? `Exposed ${total.toFixed(2)} s` : engine ? `${engine.width} × ${engine.height}` : ''
@@ -518,7 +561,10 @@ $('focusLight').onclick = () => { focusLight = !focusLight; refresh() }
 window.addEventListener('keydown', e => {
   if (busy || e.target.closest('input,select,dialog') || document.querySelector('dialog[open]')) return
   const digit = { Digit1: 'bench', Digit2: 'work', Digit3: 'top', Digit4: 'grain' }[e.code]
+  if (e.key === 'Escape' && closeMenu()) { e.preventDefault(); return }
   if (digit) look(digit)
+  else if (e.code === 'KeyN' && handling() && selected !== null && selected !== 6) { motion.invert(selected, !motion.tools[selected].goal.neg); if (!$('menu').hidden) showMenu(); touched() }
+  else if ((e.key === 'ContextMenu' || e.key === 'F10' && e.shiftKey) && handling()) { if (!closeMenu()) { const t = motion.tools[selected ?? 0], a = selected === null ? { x: size.width / 2, y: size.height / 2 } : screen([t.x, t.y, t.z]); openMenu(a.x, a.y, selected) } }
   else if (e.code === 'KeyF') look(stage === 'bench' ? viewName : stage === 'print' ? 'print' : stage === 'fixed' ? 'stop' : 'tray')
   else if (e.code === 'KeyL' && stage === 'bench') $('focusLight').click()
   else if (e.code === 'Space' && !e.repeat && stage === 'bench') $('primary').click()
@@ -629,7 +675,7 @@ async function add(sources) {
 }
 // A fresh negative never sits exactly in focus.
 function misfocus() {
-  const f = (Math.random() < .5 ? -1 : 1) * (.24 + Math.random() * .16)
+  const f = (Math.random() < .5 ? -1 : 1) * (.24 + Math.random() * .12)
   focusDial.set(f); motion.setOptics({ focus: f })
 }
 // how: 'new' for a new negative, 'add' for the one in the enlarger, or ask.
@@ -748,13 +794,15 @@ function overlay() {
     $('info').textContent = `Paper ${far(p.x)}, ${far(p.y)} mm  ${(p.angle * 180 / Math.PI).toFixed(1)}°`
   }
   $('guides').style.display = show ? '' : 'none'
-  chip.hidden = !t
+  chip.hidden = $('more').hidden = !t
+  if (!$('menu').hidden && !handling()) closeMenu()
   if (t) {
     const a = screen([t.x, t.y, t.z]), b = screen([t.x, t.y, 0])
     for (const [k, v] of [['x1', a.x], ['y1', a.y], ['x2', b.x], ['y2', b.y]]) $('drop').setAttribute(k, v)
     $('foot').setAttribute('cx', b.x); $('foot').setAttribute('cy', b.y)
     chip.textContent = Math.round(t.z * 250) + ' mm'
-    chip.style.transform = `translate(${limit(a.x + 10, 4, size.width - 70)}px,${limit(a.y - 24, 4, size.height - 24)}px)`
+    const cx = limit(a.x + 10, 4, size.width - 100), cy = limit(a.y - 24, 4, size.height - 24)
+    chip.style.transform = `translate(${cx}px,${cy}px)`; $('more').style.transform = `translate(${cx + chip.offsetWidth + 4}px,${cy}px)`
   }
 }
 // Four steps of the hand pass for one straight movement of the sheet.
@@ -842,6 +890,8 @@ function frame(now) {
   if (backlog && !dirty) watch(sent)
   // An even 60 or 72 pictures a second look smoother than an uneven 120, and
   // leave time for the exposure.
+  // Once nothing moves there is time to draw it in full.
+  if (!dirty && quality < 1 && !drawing && !run && now - drawn > 350 && engine.idle) { quality = 1; settled = now; slow = 10; dirty = true }
   if (!dirty || drawing > 1 || !engine.negative.glow || now - drawn < 12.5) return
   dirty = false; drawn = now
   // Show the moment of this frame, not the last whole step before it.
