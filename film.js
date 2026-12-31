@@ -5,7 +5,8 @@
 // by Andrea Volpato (CC BY-SA 4.0); the staging follows its published model
 // (GPLv3, as is this project: see LICENSE.txt).
 // Everything is prepared here once per film / paper pair. The GPU evaluates
-// the wavelength sums for every pixel, with no colour lookup tables between.
+// the wavelength sums of negative and print for every pixel. Only the exposure
+// of the film reads a table over chromaticity, integrated here beforehand.
 import { cmf, count, daylight, dichroics, heatGlass, planck, wavelengths } from './spectra.js'
 
 const L = [0, 1, 2]
