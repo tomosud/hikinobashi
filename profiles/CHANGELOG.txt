@@ -1,0 +1,17 @@
+spektrafilm by Andrea Volpato
+https://github.com/andreavolpato/spektrafilm
+Licensed CC BY-SA 4.0. See SPEKTRAFILM_LICENSE.txt in this directory.
+Source revision 3bb2c2d2801ff68b92019cf1dbcbb133d60832bc
+Original JSON profiles and license text copied without modification.
+
+Data derived from spektrafilm by Andrea Volpato
+https://github.com/andreavolpato/spektrafilm
+Licensed CC BY-SA 4.0. Modified by Hikinobashi contributors.
+spectra.js holds two measured data sets from the same source revision,
+interpolated to 5 nm: the cyan, magenta and yellow dichroic filters of a
+Durst Digital Light enlarger, and a Schott KG3 heat absorbing glass.
+film.js resamples the profiles to 81 bands at run time. It follows the
+published order of the upstream method (spectral upsampling, film layers,
+scattering, halation, DIR couplers, grain, enlarger, paper, viewing) and
+uses its published emulsion constants. The code was written for this
+project; the upstream renderer is not included.

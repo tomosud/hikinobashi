@@ -1,0 +1,276 @@
+// Emulsions, enlarger head and paper as spectral models.
+//
+// Photograph → scene spectrum → film layers → dye density → enlarger light →
+// paper layers → print dyes → D50 viewing. Profile data comes from spektrafilm
+// by Andrea Volpato (CC BY-SA 4.0); the staging follows its published model.
+// Everything is prepared here once per film / paper pair. The GPU evaluates
+// the wavelength sums for every pixel, with no colour lookup tables between.
+import { cmf, count, daylight, dichroics, heatGlass, planck, wavelengths } from './spectra.js'
+
+const L = [0, 1, 2]
+const sum = (n, f) => { let t = 0; for (let i = 0; i < n; i++) t += f(i); return t }
+const over = f => sum(count, f)
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v))
+export const multiply = (m, v) => m.map(r => r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
+const compose = (a, b) => a.map(r => L.map(j => r[0] * b[0][j] + r[1] * b[1][j] + r[2] * b[2][j]))
+export function invert(m) {
+  const [[a, b, c], [d, e, f], [g, h, i]] = m
+  const A = e * i - f * h, B = f * g - d * i, C = d * h - e * g, det = a * A + b * B + c * C
+  return [[A, c * h - b * i, b * f - c * e], [B, a * i - c * g, c * d - a * f], [C, b * g - a * h, a * e - b * d]]
+    .map(r => r.map(v => v / det))
+}
+
+const xyzToRGB = [[3.2404542, -1.5371385, -.4985314], [-.969266, 1.8760108, .041556], [.0556434, -.2040259, 1.0572252]]
+const bradford = [[.8951, .2664, -.1614], [-.7502, 1.7135, .0367], [.0389, -.0685, 1.0296]]
+const D65 = [.95047, 1, 1.08883]
+// XYZ under a source, adapted to the display white. Returns 3 × 81 weights
+// which integrate a transmittance or reflectance directly to linear sRGB.
+export function viewingWeights(source) {
+  const norm = 1 / over(i => cmf[1][i] * source[i])
+  const white = L.map(k => over(i => cmf[k][i] * source[i]) * norm)
+  const from = multiply(bradford, white), to = multiply(bradford, D65)
+  const adapt = compose(invert(bradford), bradford.map((r, k) => r.map(v => v * to[k] / from[k])))
+  const m = compose(xyzToRGB, adapt)
+  return L.map(k => wavelengths.map((_, i) =>
+    (m[k][0] * cmf[0][i] + m[k][1] * cmf[1][i] + m[k][2] * cmf[2][i]) * source[i] * norm))
+}
+const D55 = daylight(5500), D50 = daylight(5000)
+export const sceneWeights = viewingWeights(D55)
+export const printWeights = viewingWeights(D50)
+export const luma = [.2126729, .7151522, .072175]
+// Tungsten halogen, 3400 K, behind heat-absorbing glass.
+export const lamp = planck(3400).map((v, i) => v * heatGlass[i])
+// The eye is only partly adapted to the lamp in a dark room.
+const eye = lamp.map((v, i) => Math.pow(v, .62) * Math.pow(planck(5000)[i], .38))
+export const easelWeights = (() => {
+  const w = viewingWeights(eye)
+  return w.map(row => row.map((v, i) => v * lamp[i] / eye[i]))
+})()
+
+// Subtractive colour head. Kodak CC units: 100 = one stop-log of density.
+// A partly inserted dichroic wheel mixes filtered and clear light.
+export function headTransmission(cc, filters = dichroics) {
+  return wavelengths.map((_, i) => filters.reduce((t, f, k) =>
+    t * (1 - (1 - f[i]) * (1 - 10 ** (-cc[k] / 100))), 1))
+}
+
+// Smooth reflectance for an RGB colour: a sigmoid of a quadratic in wavelength
+// (Jakob & Hanika 2019), solved so its D55 colour returns the exact input.
+const axis = wavelengths.map(nm => (nm - 580) / 200)
+export function reflectanceFit(target, start = [0, 0, 0]) {
+  let c = start.slice(), best = Infinity, damping = 1e-4
+  const evaluate = q => {
+    const rgb = [0, 0, 0], J = [[0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    for (let i = 0; i < count; i++) {
+      const t = axis[i], u = q[0] * t * t + q[1] * t + q[2], r = 1 / Math.sqrt(1 + u * u)
+      const s = .5 + .5 * u * r, d = .5 * r * r * r
+      for (const k of L) {
+        const w = sceneWeights[k][i]
+        rgb[k] += w * s
+        J[k][0] += w * d * t * t; J[k][1] += w * d * t; J[k][2] += w * d
+      }
+    }
+    const e = L.map(k => rgb[k] - target[k])
+    return { e, J, cost: e[0] ** 2 + e[1] ** 2 + e[2] ** 2 }
+  }
+  let now = evaluate(c)
+  for (let n = 0; n < 60 && now.cost > 1e-13; n++) {
+    const { J, e } = now
+    const A = L.map(a => L.map(b => sum(3, k => J[k][a] * J[k][b])))
+    const g = L.map(a => sum(3, k => J[k][a] * e[k]))
+    for (const a of L) A[a][a] *= 1 + damping, A[a][a] += 1e-12
+    const step = multiply(invert(A), g)
+    const next = c.map((v, k) => v - step[k])
+    const trial = evaluate(next)
+    if (trial.cost < now.cost) { c = next; now = trial; damping = Math.max(1e-9, damping * .2) }
+    else { damping *= 8; if (damping > 1e8) break }
+    best = now.cost
+  }
+  return { c, error: Math.sqrt(best === Infinity ? now.cost : best) }
+}
+export const reflectance = c => axis.map(t => {
+  const u = c[0] * t * t + c[1] * t + c[2]
+  return .5 + .5 * u / Math.sqrt(1 + u * u)
+})
+
+// Chromaticity is a point on the three far faces of the RGB cube, so film
+// exposure = max(rgb) × table(face, other two channels). Radiance scales out.
+export const chromaSize = 33
+const chromaScale = .5
+let spectra
+function chromaSpectra() {
+  if (spectra) return spectra
+  spectra = []
+  const n = chromaSize - 1
+  for (let face = 0; face < 3; face++) {
+    // Walk from white so each solve starts beside a solved neighbour.
+    const plane = Array.from({ length: chromaSize }, () => [])
+    for (let y = n; y >= 0; y--) for (let x = n; x >= 0; x--) {
+      const rgb = [0, 0, 0]
+      rgb[face] = 1; rgb[(face + 1) % 3] = (x / n) ** 2; rgb[(face + 2) % 3] = (y / n) ** 2
+      const near = plane[y][x + 1] ?? plane[y + 1]?.[x]
+      plane[y][x] = reflectanceFit(rgb.map(v => v * chromaScale), near?.c)
+    }
+    spectra.push(plane.map(row => row.map(p => ({ r: reflectance(p.c).map(v => v / chromaScale), error: p.error }))))
+  }
+  return spectra
+}
+
+export function lookup(data, c, logH) {
+  const g = data.log_exposure, last = g.length - 1
+  const p = clamp((logH - g[0]) / (g[last] - g[0]) * last, 0, last), i = Math.min(last - 1, Math.floor(p))
+  return data.density_curves[i][c] * (1 - p + i) + data.density_curves[i + 1][c] * (p - i)
+}
+const erf = x => {
+  const t = 1 / (1 + .3275911 * Math.abs(x))
+  const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - .284496736) * t + .254829592) * t * Math.exp(-x * x)
+  return x < 0 ? -y : y
+}
+
+// Inhibitor released by a developing layer (row) holds back a layer (column).
+export const couplers = [[.336, .353, .302], [.154, .319, .353], [.168, .226, .273]]
+const speck = { area: .2, layer: [1.6, 1.6, 3.2], sub: [2, 1, .5], uniform: [.97, .99, .97], base: .03 }
+
+export function prepareFilm(profile) {
+  const data = profile.data ?? profile
+  const sensitivity = data.log_sensitivity.map(r => r.map(v => v == null ? 0 : 10 ** v))
+  const [uv, uvWidth, ir, irWidth] = data.hanatos2025_adaptation_window_params
+  const window = wavelengths.map(w => .25 * (1 + erf((w - uv) / (uvWidth * Math.SQRT2)))
+    * (1 - erf((w - ir) / (irWidth * Math.SQRT2))))
+  const layer = L.map(c => sensitivity.map((s, i) => s[c] * window[i] * D55[i]))
+  const grey = layer.map(s => .184 * over(i => s[i]))
+  // Hypothetical panchromatic emulsion for black-and-white work.
+  const pan = wavelengths.map((w, i) => D55[i] * (.75 * Math.exp(-.5 * ((w - 425) / 38) ** 2)
+    + .8 * Math.exp(-.5 * ((w - 530) / 45) ** 2) + .95 * Math.exp(-.5 * ((w - 612) / 27) ** 2)))
+  const panGrey = .184 * over(i => pan[i])
+  const n = chromaSize
+  const chroma = new Float32Array(n * n * 3 * 4)
+  let p = 0
+  for (const face of chromaSpectra()) for (const row of face) for (const { r } of row) {
+    for (const c of L) chroma[p++] = over(i => layer[c][i] * r[i]) / grey[c]
+    chroma[p++] = over(i => pan[i] * r[i]) / panGrey
+  }
+
+  const size = data.log_exposure.length
+  const floor = L.map(c => Math.min(...data.density_curves.map(r => r[c])))
+  const curve = data.density_curves.map(r => r.map((v, c) => Math.max(0, v - floor[c])))
+  // Published curves already include the inhibitors. Undo them for a grey
+  // ramp, so a grey exposure returns exactly to the published density.
+  const before = Array.from({ length: size }, () => [0, 0, 0])
+  for (const c of L) {
+    const shifted = data.log_exposure.map((h, i) => h - L.reduce((t, k) => t + curve[i][k] * couplers[k][c], 0))
+    let j = 0
+    for (let i = 0; i < size; i++) {
+      const h = data.log_exposure[i]
+      while (j < size - 2 && shifted[j + 1] < h) j++
+      const f = clamp((h - shifted[j]) / Math.max(1e-9, shifted[j + 1] - shifted[j]), 0, 1)
+      before[i][c] = curve[j][c] + (curve[j + 1][c] - curve[j][c]) * f
+    }
+  }
+  // Poisson–binomial variance of the three grain sublayers, for 1 µm² of film.
+  const peak = L.map(s => L.map(c => Math.max(...data.density_curves_layers.map(r => r[s][c]))))
+  const grain = data.density_curves_layers.map(r => L.map(c => {
+    const total = peak[0][c] + peak[1][c] + peak[2][c]
+    return Math.sqrt(sum(3, s => {
+      const part = peak[s][c] / total, top = peak[s][c] + speck.base * part
+      const p = clamp((Math.max(0, r[s][c]) + speck.base * part) / top, 1e-6, 1)
+      const particles = part / (speck.area * speck.layer[c] * speck.sub[s])
+      return top * top / particles * p * (1 - p * speck.uniform[c])
+    }))
+  }))
+  const curves = new Float32Array(size * 12)
+  for (let i = 0; i < size; i++) for (const c of L) {
+    curves[i * 12 + c] = curve[i][c]
+    curves[i * 12 + 4 + c] = before[i][c]
+    curves[i * 12 + 8 + c] = grain[i][c]
+  }
+  // Dye and masking-coupler absorption. Unmeasured ends carry no light.
+  const known = wavelengths.map((_, i) => data.base_density[i] != null && data.channel_density[i].some(v => v != null))
+  const dyes = data.channel_density.map(r => r.map(v => v ?? 0))
+  const base = data.base_density.map(v => v ?? 0)
+  const halation = { strong: [.015, .005, 0], weak: [.08, .02, 0], no: [.3, .1, .015] }[profile.info?.antihalation ?? 'strong']
+  return {
+    chroma, curves, size, known, dyes, base, halation, layer, grey,
+    range: [data.log_exposure[0], data.log_exposure[size - 1]],
+    develop: logH => L.map(c => {
+      const at = lookup({ log_exposure: data.log_exposure, density_curves: curve }, c, logH[c])
+      return at
+    }),
+    // Per-pixel chemistry without diffusion, for calibration and tests.
+    couple(logH) {
+      const d = this.develop(logH)
+      const held = L.map(c => logH[c] - d.reduce((t, v, k) => t + v * couplers[k][c], 0))
+      return L.map(c => lookup({ log_exposure: data.log_exposure, density_curves: before }, c, held[c]))
+    },
+    expose(rgb) {
+      const top = Math.max(...rgb), face = rgb.indexOf(top)
+      const fit = reflectanceFit(rgb.map(v => v / top * chromaScale))
+      const r = reflectance(fit.c)
+      return L.map(c => top / chromaScale * over(i => layer[c][i] * r[i]) / grey[c])
+    },
+  }
+}
+
+export function preparePaper(profile) {
+  const data = profile.data ?? profile
+  const size = data.log_exposure.length
+  const sensitivity = L.map(c => data.log_sensitivity.map(r => r[c] == null ? 0 : 10 ** r[c]))
+  const dyes = data.channel_density.map(r => r.map(v => v ?? 0))
+  const base = data.base_density.map(v => v ?? 0)
+  const known = wavelengths.map((_, i) => data.base_density[i] != null && data.channel_density[i].some(v => v != null))
+  const curves = new Float32Array(size * 4)
+  for (let i = 0; i < size; i++) for (const c of L) curves[i * 4 + c] = Math.max(0, data.density_curves[i][c])
+  const develop = logH => L.map(c => Math.max(0, lookup(data, c, logH[c])))
+  const seen = (w, d) => L.map(k => over(i => known[i]
+    ? w[k][i] * 10 ** -(base[i] + dyes[i][0] * d[0] + dyes[i][1] * d[1] + dyes[i][2] * d[2]) : 0))
+  const white = seen(printWeights, develop([-9, -9, -9]))
+  const gain = .955 / (white[0] * luma[0] + white[1] * luma[1] + white[2] * luma[2])
+  return { data, size, sensitivity, dyes, base, known, curves, develop, gain,
+    range: [data.log_exposure[0], data.log_exposure[size - 1]],
+    view: d => seen(printWeights, d).map(v => v * gain) }
+}
+
+// Light reaching each paper layer through a negative of given dye density.
+export function paperExposure(film, paper, density, head) {
+  return L.map(c => over(i => film.known[i] ? lamp[i] * head[i] * paper.sensitivity[c][i]
+    * 10 ** -(film.base[i] + film.dyes[i][0] * density[0] + film.dyes[i][1] * density[1] + film.dyes[i][2] * density[2]) : 0))
+}
+
+// Find the yellow and magenta pack and lamp level which print a photographed
+// 18.4% grey card as a neutral 18.4% grey.
+export function neutralPack(film, paper, filters = dichroics) {
+  const card = film.couple([0, 0, 0])
+  let [e, m, y] = [0, 50, 50]
+  const residual = (e, m, y) => {
+    const raw = paperExposure(film, paper, card, headTransmission([0, m, y], filters))
+    const print = paper.view(paper.develop(raw.map(v => Math.log10(v) + e)))
+    return print.map(v => Math.log(Math.max(1e-6, v) / .184))
+  }
+  const first = paperExposure(film, paper, card, headTransmission([0, m, y], filters))
+  e = -L.reduce((t, c) => t + Math.log10(first[c]) / 3, 0)
+  for (let n = 0; n < 40; n++) {
+    const r = residual(e, m, y)
+    if (Math.max(...r.map(Math.abs)) < 1e-7) break
+    const h = 1e-3
+    const cols = [residual(e + h, m, y), residual(e, m + h, y), residual(e, m, y + h)].map(q => q.map((v, k) => (v - r[k]) / h))
+    const step = multiply(invert(L.map(k => cols.map(q => q[k]))), r)
+    const damp = Math.min(1, .4 / Math.abs(step[0]), 25 / Math.abs(step[1]), 25 / Math.abs(step[2]))
+    e -= step[0] * damp; m = clamp(m - step[1] * damp, -60, 230); y = clamp(y - step[2] * damp, -60, 230)
+  }
+  return { gain: 10 ** e, pack: [0, m, y], residual: residual(e, m, y) }
+}
+
+const profiles = new Map()
+async function profile(key) {
+  if (!profiles.has(key)) {
+    const res = await fetch(new URL('./profiles/' + key + '.json', import.meta.url))
+    if (!res.ok) throw Error('Missing profile: ' + key)
+    profiles.set(key, await res.json())
+  }
+  return profiles.get(key)
+}
+export async function loadStocks(filmKey, paperKey) {
+  const [f, p] = await Promise.all([profile(filmKey), profile(paperKey)])
+  const film = prepareFilm(f), paper = preparePaper(p)
+  return { film, paper, ...neutralPack(film, paper) }
+}
